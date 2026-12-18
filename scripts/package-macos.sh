@@ -2,12 +2,18 @@
 # Build macOS release packages into dist/: a universal (Apple Silicon + Intel) eleven.app as
 #   eleven-<version>-macos-universal.dmg   (drag-to-Applications disk image)
 #   eleven-<version>-macos-universal.zip
+#   --skip-bundle   package the existing dist/eleven.app instead of building it (the release
+#                   workflow's notarize job uses this after signing and stapling the app)
 set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
 version="$(./scripts/version.sh)"
-./scripts/bundle-macos.sh --universal
+if [[ "${1:-}" == "--skip-bundle" ]]; then
+  [[ -d dist/eleven.app ]] || { echo "dist/eleven.app not found" >&2; exit 1; }
+else
+  ./scripts/bundle-macos.sh --universal
+fi
 
 base="dist/eleven-${version}-macos-universal"
 rm -f "${base}.zip" "${base}.dmg"

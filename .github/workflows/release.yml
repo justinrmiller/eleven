@@ -5,6 +5,11 @@ name: Release
 # The tag must match eleven's version in Cargo.toml *and* Cargo.lock (after bumping `version`,
 # run `cargo update --workspace`). "Run workflow" (workflow_dispatch) tests and builds the
 # packages as workflow artifacts and never publishes, whichever ref it runs on.
+#
+# With the repository variable MACOS_NOTARIZE set to `true`, the `notarize-macos` job also signs
+# eleven.app with the Developer ID certificate, notarizes and staples it and the disk image, and
+# replaces the macOS artifact before `publish` (secrets listed in scripts/macos-notarize.sh).
+# Without it the app keeps its ad-hoc signature, as before.
 on:
   push:
     tags: ["v*"]
@@ -134,11 +139,80 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  # Signs and notarizes the app built by `macos`, then rebuilds the .zip and .dmg from the stapled
+  # app and replaces the macOS artifact. It runs in its own job so the certificate and API key
+  # never share a machine with the cargo build and its third-party build scripts.
+  notarize-macos:
+    name: macOS sign and notarize
+    needs: macos
+    if: ${{ !failure() && !cancelled() && vars.MACOS_NOTARIZE == 'true' }}
+    runs-on: macos-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # scripts/version.sh (called by package-macos.sh) needs cargo; nothing is compiled here.
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: eleven-macos-universal
+          path: ${{ runner.temp }}/unsigned
+      - name: Unpack the app
+        run: |
+          mkdir -p dist
+          ditto -x -k "${RUNNER_TEMP}"/unsigned/eleven-*-macos-universal.zip dist
+          test -d dist/eleven.app
+      - name: Import the signing certificate and API key
+        env:
+          MACOS_CERTIFICATE_P12_BASE64: ${{ secrets.MACOS_CERTIFICATE_P12_BASE64 }}
+          MACOS_CERTIFICATE_PASSWORD: ${{ secrets.MACOS_CERTIFICATE_PASSWORD }}
+          APPLE_API_KEY_P8_BASE64: ${{ secrets.APPLE_API_KEY_P8_BASE64 }}
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: ./scripts/macos-notarize.sh setup
+      - name: Sign and notarize the app
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          ./scripts/macos-notarize.sh sign dist/eleven.app
+          ./scripts/macos-notarize.sh notarize dist/eleven.app
+      - name: Package the stapled app
+        run: ./scripts/package-macos.sh --skip-bundle
+      - name: Sign and notarize the disk image
+        env:
+          APPLE_API_KEY_ID: ${{ secrets.APPLE_API_KEY_ID }}
+          APPLE_API_ISSUER_ID: ${{ secrets.APPLE_API_ISSUER_ID }}
+        run: |
+          dmg="$(ls dist/eleven-*-macos-universal.dmg)"
+          ./scripts/macos-notarize.sh sign "$dmg"
+          ./scripts/macos-notarize.sh notarize "$dmg"
+      - name: Check the bundle
+        run: |
+          archs="$(lipo -archs dist/eleven.app/Contents/MacOS/eleven)"
+          [[ "$archs" == *x86_64* && "$archs" == *arm64* ]]
+          codesign --verify --deep --strict --verbose=2 dist/eleven.app
+          xcrun stapler validate dist/eleven.app
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: eleven-macos-universal
+          path: |
+            dist/*.dmg
+            dist/*.zip
+          if-no-files-found: error
+          overwrite: true
+      - name: Delete the temporary keychain and API key
+        if: always()
+        run: ./scripts/macos-notarize.sh cleanup
+
   publish:
     name: publish GitHub release
-    # Only a pushed tag publishes; manual runs on a tag ref only build.
-    if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [version, test, linux, macos]
+    # Only a pushed tag publishes; manual runs on a tag ref only build. Runs when notarize-macos
+    # succeeded or was skipped (MACOS_NOTARIZE unset).
+    if: ${{ !failure() && !cancelled() && github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v') }}
+    needs: [version, test, linux, macos, notarize-macos]
     runs-on: ubuntu-latest
     permissions:
       contents: write
