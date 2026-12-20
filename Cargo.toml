@@ -6,7 +6,6 @@ members = ["crates/core", "crates/skin", "crates/audio", "crates/app"]
 version = "0.1.3"
 edition = "2024"
 rust-version = "1.95"
-description = "eleven: an XMMS-style audio player written in Rust and egui"
 
 [workspace.dependencies]
 eleven-core = { path = "crates/core" }
@@ -14,7 +13,7 @@ eleven-skin = { path = "crates/skin" }
 eleven-audio = { path = "crates/audio" }
 
 # GUI
-eframe = { version = "0.37", default-features = false, features = [
+eframe = { version = "0.38", default-features = false, features = [
     "accesskit",
     "clipboard",
     "default_fonts",
@@ -22,8 +21,8 @@ eframe = { version = "0.37", default-features = false, features = [
     "wayland",
     "x11",
 ] }
-egui = "0.37"
-egui_kittest = "0.37"
+egui = "0.38"
+egui_kittest = "0.38"
 rfd = "0.18"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 
@@ -33,10 +32,10 @@ cpal = "0.18"
 rubato = "5"
 rtrb = "0.4"
 rustfft = "6.4"
-lofty = "0.25"
+lofty = "0.26"
 
 # Networking / archives / images
-ureq = "3.5"
+ureq = "3.6"
 zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 
