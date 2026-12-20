@@ -5,12 +5,10 @@
 //! browsers clip such data; the `image` crate rejects the whole file. This decoder takes the
 //! forgiving route and is used when `image` refuses an RLE bitmap.
 
-use crate::Bitmap;
+use crate::{Bitmap, MAX_SHEET_SIDE};
 
 const BI_RLE8: u32 = 1;
 const BI_RLE4: u32 = 2;
-/// Refuse absurd dimensions instead of allocating for them.
-const MAX_SIDE: u32 = 4096;
 
 fn u16_at(d: &[u8], i: usize) -> Option<u16> {
     d.get(i..i + 2).map(|b| u16::from_le_bytes([b[0], b[1]]))
@@ -60,8 +58,8 @@ pub fn decode_rle_bmp(data: &[u8]) -> Option<Bitmap> {
     };
     let w = u32::try_from(width)
         .ok()
-        .filter(|&w| (1..=MAX_SIDE).contains(&w))?;
-    let h = Some(height.unsigned_abs()).filter(|&h| (1..=MAX_SIDE).contains(&h))?;
+        .filter(|&w| (1..=MAX_SHEET_SIDE).contains(&w))?;
+    let h = Some(height.unsigned_abs()).filter(|&h| (1..=MAX_SHEET_SIDE).contains(&h))?;
     let (wu, hu) = (usize::try_from(w).ok()?, usize::try_from(h).ok()?);
     let bottom_up = height > 0;
 

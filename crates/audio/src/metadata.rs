@@ -55,6 +55,18 @@ pub fn read_tags(path: &Path) -> Option<TagInfo> {
     }
 }
 
+/// Reads one file's tags with `read`. A panic in a tag parser (lofty is not panic-free on
+/// malformed files) gives empty tags instead of ending the worker thread, which would lose
+/// this request and, once every worker had died, all later ones.
+fn scan(read: fn(&Path) -> Option<TagInfo>, path: &Path) -> TagInfo {
+    std::panic::catch_unwind(|| read(path))
+        .unwrap_or_else(|_| {
+            log::warn!("reading tags crashed on {}", path.display());
+            None
+        })
+        .unwrap_or_default()
+}
+
 /// A pool of threads that read tags for playlist entries.
 pub struct MetadataScanner {
     requests: Sender<(EntryId, PathBuf)>,
@@ -73,6 +85,11 @@ impl MetadataScanner {
     /// Starts `workers` scanning threads. `notify` is called after each result.
     #[must_use]
     pub fn new(workers: usize, notify: &Notify) -> Self {
+        Self::with_reader(workers, notify, read_tags)
+    }
+
+    /// Like [`MetadataScanner::new`], reading each file with `read`.
+    fn with_reader(workers: usize, notify: &Notify, read: fn(&Path) -> Option<TagInfo>) -> Self {
         let (req_tx, req_rx) = crossbeam_channel::unbounded::<(EntryId, PathBuf)>();
         let (res_tx, res_rx) = crossbeam_channel::unbounded();
         for i in 0..workers.max(1) {
@@ -83,7 +100,7 @@ impl MetadataScanner {
                 .name(format!("eleven-tags-{i}"))
                 .spawn(move || {
                     for (id, path) in rx {
-                        let info = read_tags(&path).unwrap_or_default();
+                        let info = scan(read, &path);
                         if tx.send((id, info)).is_err() {
                             break;
                         }
@@ -112,5 +129,36 @@ impl MetadataScanner {
     #[must_use]
     pub fn wait(&self, timeout: Duration) -> Option<(EntryId, TagInfo)> {
         self.results.recv_timeout(timeout).ok()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use eleven_core::{Location, Playlist};
+
+    fn crashes_on_bad(path: &Path) -> Option<TagInfo> {
+        assert!(!path.ends_with("bad.mp3"), "simulated parser crash");
+        Some(TagInfo {
+            title: Some("Fine".into()),
+            ..TagInfo::default()
+        })
+    }
+
+    #[test]
+    fn a_crashing_tag_parser_does_not_stop_the_scanner() {
+        let notify: Notify = std::sync::Arc::new(|| {});
+        // One worker: if the crash ended it, the second request would never be answered.
+        let scanner = MetadataScanner::with_reader(1, &notify, crashes_on_bad);
+        let mut playlist = Playlist::new();
+        let bad = playlist.push(Location::File("bad.mp3".into()));
+        let good = playlist.push(Location::File("good.mp3".into()));
+        scanner.request(bad, "bad.mp3".into());
+        scanner.request(good, "good.mp3".into());
+        let timeout = Duration::from_secs(10);
+        assert_eq!(scanner.wait(timeout), Some((bad, TagInfo::default())));
+        let (id, info) = scanner.wait(timeout).expect("the worker survived");
+        assert_eq!(id, good);
+        assert_eq!(info.title.as_deref(), Some("Fine"));
     }
 }

@@ -58,7 +58,19 @@ impl SkinLook {
     #[must_use]
     pub fn from_skin(ctx: &Context, skin: Skin) -> Self {
         let mut textures = HashMap::new();
+        // The renderer asserts that textures fit the GPU: draw a sheet that doesn't fit with
+        // the built-in look instead. The loader's cap makes this rare.
+        let max_side = ctx.input(|i| i.max_texture_side);
         for (sheet, bmp) in skin.sheets() {
+            if bmp.width as usize > max_side || bmp.height as usize > max_side {
+                log::warn!(
+                    "skin sheet {} is {}x{}, over the GPU's {max_side}-pixel limit",
+                    sheet.file_name(),
+                    bmp.width,
+                    bmp.height
+                );
+                continue;
+            }
             let image = ColorImage::from_rgba_unmultiplied(
                 [bmp.width as usize, bmp.height as usize],
                 &bmp.rgba,
@@ -491,6 +503,35 @@ mod tests {
         });
         assert_eq!(l.playlist_style(), Builtin.playlist_style());
         assert_eq!(l.vis_colors(), Builtin.vis_colors());
+    }
+
+    #[test]
+    fn sheets_too_big_for_the_gpu_fall_back_to_builtin() {
+        // egui needs at least 1024 for its own font texture.
+        let ctx = Context::default();
+        let mut output = ctx.run_ui(
+            egui::RawInput {
+                max_texture_side: Some(1024),
+                ..Default::default()
+            },
+            |_| {},
+        );
+        output.textures_delta.clear();
+        let spec = SyntheticSkin {
+            widen: Some((Sheet::Main, 1025)),
+            ..Default::default()
+        };
+        let skin = Skin::from_bytes("Synthetic", &spec.build()).unwrap();
+        let l = SkinLook::from_skin(&ctx, skin);
+        let p = Painter::new(ctx, egui::LayerId::background(), Rect::EVERYTHING);
+        assert!(
+            !l.blit(&p, sprites::MAIN, Pos2::ZERO),
+            "main.bmp is too wide"
+        );
+        assert!(
+            l.blit(&p, cbuttons::PLAY[0], Pos2::ZERO),
+            "cbuttons.bmp fits"
+        );
     }
 
     #[test]

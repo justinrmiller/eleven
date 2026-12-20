@@ -1,5 +1,6 @@
 //! File and stream decoding via symphonia, producing interleaved stereo `f32` samples.
 
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::time::Duration;
 
@@ -17,6 +18,19 @@ use crate::error::{AudioError, Result};
 /// How many undecodable packets in a row are tolerated before giving up.
 const MAX_CONSECUTIVE_DECODE_ERRORS: usize = 64;
 
+/// The error for a panic inside symphonia.
+fn crashed() -> AudioError {
+    AudioError::Decode("the decoder crashed on this data".into())
+}
+
+/// Runs `f`, turning a panic into [`crashed`]. symphonia's demuxers and codecs are not
+/// panic-free on malformed input, and a panic would otherwise end the thread running them:
+/// the engine's (no playback until restart) or a tag scanner's. The caller must not reuse
+/// state that `f` was changing when it panicked.
+fn catch_crash<T>(f: impl FnOnce() -> Result<T>) -> Result<T> {
+    catch_unwind(AssertUnwindSafe(f)).unwrap_or_else(|_| Err(crashed()))
+}
+
 /// A demuxer + decoder pair for the default audio track of a source.
 pub struct Decoder {
     format: Box<dyn FormatReader>,
@@ -29,6 +43,9 @@ pub struct Decoder {
     scratch: Vec<f32>,
     /// After an accurate seek, frames before this time are discarded.
     skip_until: Option<f64>,
+    /// symphonia panicked in a call on this decoder: its state can't be trusted, so every
+    /// later call fails.
+    crashed: bool,
 }
 
 impl std::fmt::Debug for Decoder {
@@ -73,8 +90,17 @@ impl Decoder {
     /// Opens any media source. `extension` and `mime_type` are optional probing hints.
     ///
     /// # Errors
-    /// Fails if the format or codec is unsupported or there is no audio track.
+    /// Fails if the format or codec is unsupported, there is no audio track, or symphonia
+    /// panics on the data.
     pub fn open_source(
+        source: Box<dyn MediaSource>,
+        extension: Option<&str>,
+        mime_type: Option<&str>,
+    ) -> Result<Self> {
+        catch_crash(|| Self::probe(source, extension, mime_type))
+    }
+
+    fn probe(
         source: Box<dyn MediaSource>,
         extension: Option<&str>,
         mime_type: Option<&str>,
@@ -107,6 +133,7 @@ impl Decoder {
             info: TrackInfo::default(),
             scratch: Vec::new(),
             skip_until: None,
+            crashed: false,
         };
         this.info = TrackInfo {
             title: None,
@@ -158,8 +185,26 @@ impl Decoder {
     /// used. Returns `Ok(false)` at the end of the stream.
     ///
     /// # Errors
-    /// Returns an error if too many packets in a row cannot be decoded or the source fails.
+    /// Returns an error if too many packets in a row cannot be decoded, the source fails, or
+    /// symphonia panicked in this or an earlier call.
     pub fn decode_next(&mut self, out: &mut Vec<f32>) -> Result<bool> {
+        self.guarded(|this| this.decode_packet(out))
+    }
+
+    /// Runs `f` on this decoder unless an earlier call crashed it, and marks it crashed if
+    /// `f` panics.
+    fn guarded<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
+        if self.crashed {
+            return Err(crashed());
+        }
+        let result = catch_unwind(AssertUnwindSafe(|| f(self)));
+        result.unwrap_or_else(|_| {
+            self.crashed = true;
+            Err(crashed())
+        })
+    }
+
+    fn decode_packet(&mut self, out: &mut Vec<f32>) -> Result<bool> {
         let mut errors = 0;
         loop {
             let packet = match self.format.next_packet() {
@@ -214,8 +259,13 @@ impl Decoder {
     /// Seeks to `position` (sample-accurately) and returns the position actually reached.
     ///
     /// # Errors
-    /// Fails if the source is not seekable or the demuxer rejects the seek.
+    /// Fails if the source is not seekable, the demuxer rejects the seek, or symphonia
+    /// panicked in this or an earlier call.
     pub fn seek(&mut self, position: Duration) -> Result<Duration> {
+        self.guarded(|this| this.seek_to(position))
+    }
+
+    fn seek_to(&mut self, position: Duration) -> Result<Duration> {
         if !self.info.seekable {
             return Err(AudioError::Seek("source is not seekable".into()));
         }

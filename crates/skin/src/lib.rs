@@ -22,6 +22,11 @@ pub use textfiles::{PlaylistColors, Rgb};
 /// Largest archive member eleven will read (guards against zip bombs).
 const MAX_MEMBER_BYTES: u64 = 16 * 1024 * 1024;
 
+/// Largest sheet width or height accepted. Classic sheets are a few hundred pixels. Without a
+/// cap, a small compressed member can decode to a huge image: hundreds of megabytes, and a
+/// texture larger than the GPU allows, which crashes the renderer.
+pub const MAX_SHEET_SIDE: u32 = 4096;
+
 /// An RGBA bitmap.
 #[derive(Clone, PartialEq, Eq)]
 pub struct Bitmap {
@@ -218,7 +223,12 @@ fn read_archive(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, SkinError> {
 }
 
 fn decode_bitmap(name: &str, data: &[u8]) -> Result<Bitmap, SkinError> {
-    match image::load_from_memory(data) {
+    let mut reader = image::ImageReader::new(Cursor::new(data)).with_guessed_format()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_SHEET_SIDE);
+    limits.max_image_height = Some(MAX_SHEET_SIDE);
+    reader.limits(limits);
+    match reader.decode() {
         Ok(img) => {
             let img = img.to_rgba8();
             Ok(Bitmap {
@@ -239,6 +249,28 @@ fn decode_bitmap(name: &str, data: &[u8]) -> Result<Bitmap, SkinError> {
 mod tests {
     use super::*;
     use synthetic::{SyntheticSkin, sheet_color};
+
+    fn png(width: u32, height: u32) -> Vec<u8> {
+        let mut out = Vec::new();
+        image::DynamicImage::new_rgb8(width, height)
+            .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+            .unwrap();
+        out
+    }
+
+    #[test]
+    fn oversized_sheets_are_refused() {
+        // A PNG under a .bmp name decodes like any other sheet, so it shares the size cap.
+        let ok = decode_bitmap("main.bmp", &png(MAX_SHEET_SIDE, 1)).unwrap();
+        assert_eq!((ok.width, ok.height), (MAX_SHEET_SIDE, 1));
+        for (w, h) in [(MAX_SHEET_SIDE + 1, 1), (1, MAX_SHEET_SIDE + 1)] {
+            let err = decode_bitmap("main.bmp", &png(w, h)).unwrap_err();
+            assert!(
+                matches!(&err, SkinError::Image { name, .. } if name == "main.bmp"),
+                "{w}x{h}: {err}"
+            );
+        }
+    }
 
     #[test]
     fn loads_a_complete_synthetic_skin() {

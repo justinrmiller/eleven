@@ -2,13 +2,13 @@
 
 mod common;
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::time::Duration;
 
 use common::{fixture, frame_index, write_index_wav};
 use eleven_audio::AudioError;
 use eleven_audio::decoder::Decoder;
-use symphonia::core::io::ReadOnlySource;
+use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 fn decode_all(d: &mut Decoder) -> Vec<f32> {
     let mut out = Vec::new();
@@ -157,4 +157,82 @@ fn unseekable_sources_report_and_refuse_seeks() {
     assert!(format!("{d:?}").contains("Decoder"));
     d.info_mut().title = Some("x".into());
     assert_eq!(d.info().title.as_deref(), Some("x"));
+}
+
+/// An in-memory source that panics on the first read after `limit` bytes have been read:
+/// a stand-in for a demuxer or codec bug that malformed input triggers.
+struct PanicsAfter {
+    data: Cursor<Vec<u8>>,
+    limit: usize,
+    read: usize,
+}
+
+impl PanicsAfter {
+    fn new(data: Vec<u8>, limit: usize) -> Self {
+        Self {
+            data: Cursor::new(data),
+            limit,
+            read: 0,
+        }
+    }
+}
+
+impl Read for PanicsAfter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert!(self.read < self.limit, "simulated decoder crash");
+        let n = self.data.read(buf)?;
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl Seek for PanicsAfter {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+impl MediaSource for PanicsAfter {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        u64::try_from(self.data.get_ref().len()).ok()
+    }
+}
+
+fn index_wav_bytes(frames: u32) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.wav");
+    write_index_wav(&path, 8_000, frames);
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn a_crash_while_opening_is_an_error() {
+    let source = PanicsAfter::new(index_wav_bytes(8_000), 0);
+    let err = Decoder::open_source(Box::new(source), Some("wav"), None).unwrap_err();
+    assert!(matches!(err, AudioError::Decode(_)), "{err}");
+    assert!(err.to_string().contains("crashed"), "{err}");
+}
+
+#[test]
+fn a_decoder_that_crashed_fails_from_then_on() {
+    // 2 MB of audio; the source breaks after 256 KiB, well past the header.
+    let source = PanicsAfter::new(index_wav_bytes(500_000), 256 * 1024);
+    let mut d = Decoder::open_source(Box::new(source), Some("wav"), None).unwrap();
+    let mut out = Vec::new();
+    let err = loop {
+        match d.decode_next(&mut out) {
+            Ok(true) => {}
+            Ok(false) => panic!("reached the end without hitting the crash"),
+            Err(e) => break e,
+        }
+    };
+    assert!(err.to_string().contains("crashed"), "{err}");
+    assert!(!out.is_empty(), "audio before the crash was decoded");
+    // The decoder's state is suspect now: no more decoding, and no seek to revive it.
+    assert!(d.decode_next(&mut out).is_err());
+    assert!(d.seek(Duration::ZERO).is_err());
+    assert!(d.decode_next(&mut out).is_err());
 }
