@@ -72,6 +72,18 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// Cleans text from tags or a stream for one-line displays: control characters (line breaks,
+/// tabs, NULs) become spaces and the ends are trimmed. Returns `None` if nothing is left.
+#[must_use]
+pub fn single_line(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Formats an optional duration, using `--:--` when unknown.
 #[must_use]
 pub fn format_optional_duration(duration: Option<Duration>) -> String {
@@ -245,6 +257,20 @@ mod tests {
 
     fn s(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn single_line_drops_control_characters() {
+        assert_eq!(
+            single_line("Line one\r\nline\ttwo\0").as_deref(),
+            Some("Line one  line two")
+        );
+        assert_eq!(
+            single_line("  Caf\u{e9} \u{1b}[0m ").as_deref(),
+            Some("Caf\u{e9}  [0m")
+        );
+        assert_eq!(single_line(" \n\t "), None);
+        assert_eq!(single_line(""), None);
     }
 
     #[test]

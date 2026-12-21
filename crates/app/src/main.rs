@@ -3,7 +3,6 @@
 //! Usage: `eleven [FILE | FOLDER | PLAYLIST | URL]...` — arguments are added to the playlist and
 //! the first one starts playing.
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
@@ -13,22 +12,6 @@ use eleven_app::ui::layout::{Frame, Sections};
 use eleven_app::{Controller, ElevenApp, Persistence};
 use eleven_audio::{MetadataScanner, Notify};
 use eleven_core::Config;
-
-/// Adds command-line arguments to the playlist and plays the first one.
-fn enqueue_args(controller: &mut Controller, args: &[String]) {
-    let before = controller.playlist().len();
-    for arg in args {
-        let lower = arg.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            controller.add_location(arg);
-        } else {
-            controller.add_paths(&[PathBuf::from(arg)]);
-        }
-    }
-    if controller.playlist().len() > before {
-        controller.play_index(before);
-    }
-}
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -82,7 +65,7 @@ fn main() -> eframe::Result {
         controller.show_message(&warning);
     }
     let args: Vec<String> = std::env::args().skip(1).collect();
-    enqueue_args(&mut controller, &args);
+    controller.open_args(&args);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("eleven")

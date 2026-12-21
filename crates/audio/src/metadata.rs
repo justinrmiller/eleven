@@ -5,6 +5,7 @@ use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
 use eleven_core::EntryId;
+use eleven_core::format::single_line;
 use lofty::prelude::{Accessor, AudioFile, TaggedFileExt};
 
 use crate::decoder::Decoder;
@@ -23,8 +24,9 @@ pub struct TagInfo {
     pub duration: Option<Duration>,
 }
 
+/// A tag value fit for one-line displays, or `None` if it is missing or blank.
 fn non_empty(s: Option<std::borrow::Cow<'_, str>>) -> Option<String> {
-    s.map(|v| v.trim().to_owned()).filter(|v| !v.is_empty())
+    single_line(&s?)
 }
 
 /// Reads tags with lofty, falling back to probing the file with symphonia for the duration.
@@ -143,6 +145,16 @@ mod tests {
             title: Some("Fine".into()),
             ..TagInfo::default()
         })
+    }
+
+    #[test]
+    fn tag_values_are_single_lines() {
+        assert_eq!(
+            non_empty(Some("Multi\nline\tcomment ".into())).as_deref(),
+            Some("Multi line comment")
+        );
+        assert_eq!(non_empty(Some(" \r\n".into())), None);
+        assert_eq!(non_empty(None), None);
     }
 
     #[test]

@@ -101,7 +101,8 @@ pub fn decode_metadata(bytes: &[u8]) -> String {
 /// Extracts the `StreamTitle` value from a metadata block, if present and non-empty.
 ///
 /// Titles may themselves contain apostrophes (`Don't Stop`), so the value ends at the first
-/// `';` sequence rather than the first quote.
+/// `';` sequence rather than the first quote. Control characters become spaces (see
+/// [`crate::format::single_line`]).
 #[must_use]
 pub fn parse_stream_title(meta: &str) -> Option<String> {
     const KEY: &str = "StreamTitle='";
@@ -111,8 +112,7 @@ pub fn parse_stream_title(meta: &str) -> Option<String> {
         Some(end) => &rest[..end],
         None => rest.strip_suffix('\'').unwrap_or(rest),
     };
-    let value = value.trim();
-    (!value.is_empty()).then(|| value.to_owned())
+    crate::format::single_line(value)
 }
 
 /// Encodes a metadata block exactly as a server would (used by tests and the test server).
@@ -210,6 +210,11 @@ mod tests {
         assert_eq!(
             parse_stream_title("StreamTitle='  padded ';").as_deref(),
             Some("padded")
+        );
+        assert_eq!(
+            parse_stream_title("StreamTitle='Two\r\nlines';").as_deref(),
+            Some("Two  lines"),
+            "titles are drawn on one line"
         );
     }
 

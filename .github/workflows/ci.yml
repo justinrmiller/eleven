@@ -44,11 +44,13 @@ jobs:
       - name: rustfmt
         run: cargo fmt --all -- --check
 
+      # --locked: fail on a stale Cargo.lock here rather than at release time, where the
+      # packaging scripts build with --locked.
       - name: clippy
-        run: cargo clippy --workspace --all-targets -- -D warnings
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
 
       - name: test
-        run: cargo test --workspace
+        run: cargo test --workspace --locked
 
       - name: Build macOS app bundle
         if: runner.os == 'macOS'

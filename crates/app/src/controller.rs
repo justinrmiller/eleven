@@ -760,6 +760,28 @@ impl Controller {
     // ----------------------------------------------------------------------------------------
     // Playlist contents
 
+    /// Adds command-line arguments (files, folders, playlists, stream URLs and the `file://`
+    /// URIs desktop launchers pass for `%U`) and plays the first entry added.
+    pub fn open_args(&mut self, args: &[String]) {
+        let before = self.playlist.len();
+        for arg in args {
+            let lower = arg.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                self.add_location(arg);
+            } else if lower.starts_with("file://") {
+                if let Location::File(path) = Location::parse(arg, None) {
+                    self.add_paths(&[path]);
+                }
+            } else {
+                // Taken verbatim: a file name may start or end with spaces.
+                self.add_paths(&[PathBuf::from(arg)]);
+            }
+        }
+        if self.playlist.len() > before {
+            self.play_index(before);
+        }
+    }
+
     /// Adds files, folders (recursively) and playlist files. Returns the number of entries
     /// added. Tags are requested for new local files.
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
@@ -1634,6 +1656,39 @@ mod tests {
         }
         assert!(r.c.spectrum().0.iter().all(|&l| l == 0.0));
         assert!(r.c.scope().iter().all(|&s| s.abs() < 1e-3));
+    }
+
+    #[test]
+    fn command_line_arguments_take_paths_and_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("My Song.mp3");
+        std::fs::write(&song, b"").unwrap();
+        let uri = format!("file://{}", dir.path().join("My%20Song.mp3").display());
+        let mut r = rig();
+        r.c.open_args(&[
+            uri,
+            song.to_string_lossy().into_owned(),
+            "http://radio.example/live".to_owned(),
+            dir.path()
+                .join("missing.mp3")
+                .to_string_lossy()
+                .into_owned(),
+        ]);
+        let locations: Vec<Location> =
+            r.c.playlist()
+                .entries()
+                .iter()
+                .map(|e| e.location.clone())
+                .collect();
+        assert_eq!(
+            locations,
+            [
+                Location::File(song.clone()),
+                Location::File(song.clone()),
+                Location::Url("http://radio.example/live".into()),
+            ]
+        );
+        assert_eq!(r.backend.lock().unwrap().plays(), [Location::File(song)]);
     }
 
     #[test]
