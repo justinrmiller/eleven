@@ -256,7 +256,6 @@ fn seek_and_pause_without_a_track_are_ignored() {
     engine.resume();
     std::thread::sleep(Duration::from_millis(30));
     assert_eq!(engine.state(), PlaybackState::Stopped);
-    let _ = engine.underruns();
 }
 
 #[test]

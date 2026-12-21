@@ -27,7 +27,6 @@ pub struct Shared {
     flush_requested: AtomicU64,
     flush_acked: AtomicU64,
     frames_played: AtomicU64,
-    underruns: AtomicU64,
     /// Set by the output when its stream died (device unplugged, stream invalidated).
     stream_lost: AtomicBool,
 }
@@ -41,7 +40,6 @@ impl Default for Shared {
             flush_requested: AtomicU64::new(0),
             flush_acked: AtomicU64::new(0),
             frames_played: AtomicU64::new(0),
-            underruns: AtomicU64::new(0),
             stream_lost: AtomicBool::new(false),
         }
     }
@@ -87,12 +85,6 @@ impl Shared {
     #[must_use]
     pub fn frames_played(&self) -> u64 {
         self.frames_played.load(Ordering::Relaxed)
-    }
-
-    /// Number of times the output ran dry while playing.
-    #[must_use]
-    pub fn underruns(&self) -> u64 {
-        self.underruns.load(Ordering::Relaxed)
     }
 
     /// Called by an output whose stream stopped for good; the engine then reopens the output.
@@ -196,9 +188,6 @@ impl Renderer {
         let take = frames.min(available);
         let gain = volume_gain(self.shared.volume());
         let (gl, gr) = balance_gains(self.shared.balance());
-        if take < frames && !paused {
-            self.shared.underruns.fetch_add(1, Ordering::Relaxed);
-        }
         if take > 0
             && let Ok(chunk) = self.consumer.read_chunk(take * 2)
         {
@@ -334,7 +323,6 @@ mod tests {
         p.renderer.render(&mut out, 2);
         assert_eq!(&out[..2], &[0.25, -0.5]);
         assert_eq!(shared.frames_played(), 4);
-        assert_eq!(shared.underruns(), 0);
         // The visualiser got the pre-volume mono mix.
         assert_eq!(p.vis.slots(), 4);
         assert!(p.vis.pop().unwrap().abs() < f32::EPSILON);
@@ -351,7 +339,7 @@ mod tests {
         p.renderer.render(&mut out, 2);
         assert!(out[0] > 0.0);
         assert_eq!(&out[2..], &[0.0; 4]);
-        assert_eq!(shared.underruns(), 1);
+        assert_eq!(shared.frames_played(), 1, "the padding is not played time");
     }
 
     #[test]
@@ -365,7 +353,6 @@ mod tests {
         p.renderer.render(&mut out, 2);
         assert_eq!(out, [0.0; 4]);
         assert_eq!(p.renderer.consumer.slots(), 2);
-        assert_eq!(shared.underruns(), 0, "pausing is not an underrun");
     }
 
     #[test]

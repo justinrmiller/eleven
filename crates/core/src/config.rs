@@ -32,6 +32,13 @@ impl VisMode {
     }
 }
 
+/// Writes a path that is valid UTF-8 and leaves out one that is not. TOML strings must be
+/// UTF-8, and serde's own `Path` serialiser fails on such a path, which would stop every
+/// setting from being saved because of one folder name in a legacy encoding.
+fn utf8_path<S: serde::Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    path.as_deref().and_then(Path::to_str).serialize(s)
+}
+
 /// All persisted settings. Unknown keys are ignored and missing keys take their defaults, so
 /// configs from older or newer versions still load.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -66,8 +73,10 @@ pub struct Config {
     /// Preferred output device name; `None` uses the system default.
     pub output_device: Option<String>,
     /// Active `.wsz` skin; `None` uses the built-in look.
+    #[serde(serialize_with = "utf8_path")]
     pub skin: Option<PathBuf>,
     /// Directory the file dialogs open in.
+    #[serde(serialize_with = "utf8_path")]
     pub last_directory: Option<PathBuf>,
     /// Index of the current track in the saved playlist.
     pub current_track: Option<usize>,
@@ -209,6 +218,32 @@ impl Config {
 mod tests {
     use super::*;
     use crate::eq::BANDS;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_do_not_stop_the_config_saving() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/caf\xe9"));
+        let c = Config {
+            volume: 0.3,
+            skin: Some(odd.join("skin.wsz")),
+            last_directory: Some(odd),
+            ..Config::default()
+        };
+        let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(back.skin, None);
+        assert_eq!(back.last_directory, None);
+        assert!(
+            (back.volume - 0.3).abs() < f32::EPSILON,
+            "the other settings are saved"
+        );
+        let ok = Config {
+            last_directory: Some("/music/café".into()),
+            ..Config::default()
+        };
+        let back = Config::from_toml(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(back.last_directory, ok.last_directory);
+    }
 
     #[test]
     fn defaults_round_trip() {

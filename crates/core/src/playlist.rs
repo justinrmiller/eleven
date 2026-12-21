@@ -4,6 +4,7 @@
 //! and asynchronous metadata updates survive sorting, moving and removal of other entries.
 
 use std::collections::HashSet;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -37,7 +38,7 @@ impl Location {
             {
                 rest = &rest["localhost".len()..];
             }
-            return Self::File(PathBuf::from(percent_decode(rest)));
+            return Self::File(path_from_bytes(percent_decode(rest)));
         }
         let path = PathBuf::from(trimmed);
         match base_dir {
@@ -65,10 +66,15 @@ impl Location {
     }
 
     /// The full path or URL as a string, as written to playlist files.
+    ///
+    /// A path that is not valid UTF-8 (a file name in a legacy encoding) is written as a
+    /// percent-encoded `file://` URL, which [`Location::parse`] turns back into the same bytes.
     #[must_use]
     pub fn as_playlist_string(&self) -> String {
         match self {
-            Self::File(path) => path.display().to_string(),
+            Self::File(path) => path
+                .to_str()
+                .map_or_else(|| file_url(path), ToOwned::to_owned),
             Self::Url(url) => url.clone(),
         }
     }
@@ -86,7 +92,7 @@ impl Location {
 }
 
 /// Decodes `%XX` escapes (as used in `file://` URLs). Invalid escapes are kept verbatim.
-fn percent_decode(input: &str) -> String {
+fn percent_decode(input: &str) -> Vec<u8> {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -102,7 +108,42 @@ fn percent_decode(input: &str) -> String {
         out.push(bytes[i]);
         i += 1;
     }
-    String::from_utf8_lossy(&out).into_owned()
+    out
+}
+
+/// A path from raw bytes. On Unix any bytes are a valid path; elsewhere invalid UTF-8 is
+/// replaced.
+fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStringExt;
+        PathBuf::from(std::ffi::OsString::from_vec(bytes))
+    }
+    #[cfg(not(unix))]
+    {
+        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+    }
+}
+
+/// A `file://` URL for `path`, percent-encoding every byte except unreserved characters and
+/// `/`. Only used for paths that are not valid UTF-8.
+fn file_url(path: &Path) -> String {
+    #[cfg(unix)]
+    let bytes = {
+        use std::os::unix::ffi::OsStrExt;
+        path.as_os_str().as_bytes().to_vec()
+    };
+    #[cfg(not(unix))]
+    let bytes = path.to_string_lossy().into_owned().into_bytes();
+    let mut url = String::from("file://");
+    for b in bytes {
+        if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
+            url.push(char::from(b));
+        } else {
+            let _ = write!(url, "%{b:02X}");
+        }
+    }
+    url
 }
 
 fn hex_val(b: u8) -> Option<u8> {
@@ -814,9 +855,24 @@ mod tests {
 
     #[test]
     fn percent_decode_handles_bad_escapes() {
-        assert_eq!(percent_decode("a%2Fb"), "a/b");
-        assert_eq!(percent_decode("100%"), "100%");
-        assert_eq!(percent_decode("%zz%4"), "%zz%4");
+        assert_eq!(percent_decode("a%2Fb"), b"a/b");
+        assert_eq!(percent_decode("100%"), b"100%");
+        assert_eq!(percent_decode("%zz%4"), b"%zz%4");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_survive_a_playlist_round_trip() {
+        use std::os::unix::ffi::OsStrExt;
+        // "café 100%.mp3" with the é in Latin-1: not valid UTF-8.
+        let path = PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/caf\xe9 100%.mp3"));
+        let location = Location::File(path.clone());
+        let written = location.as_playlist_string();
+        assert_eq!(written, "file:///music/caf%E9%20100%25.mp3");
+        assert_eq!(Location::parse(&written, None), location);
+        // Valid UTF-8 paths are written as they are.
+        let plain = Location::File("/music/café 100%.mp3".into());
+        assert_eq!(plain.as_playlist_string(), "/music/café 100%.mp3");
     }
 
     #[test]
