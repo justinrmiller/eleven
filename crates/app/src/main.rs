@@ -64,7 +64,8 @@ fn main() -> eframe::Result {
     if let Some(warning) = warning {
         controller.show_message(&warning);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
+    // Not `env::args()`, which panics on a file name that is not valid UTF-8.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
     controller.open_args(&args);
 
     let mut viewport = egui::ViewportBuilder::default()
@@ -90,7 +91,7 @@ fn main() -> eframe::Result {
             eleven_app::ui::configure(&cc.egui_ctx);
             Ok(Box::new(ElevenApp::new(
                 controller,
-                Box::new(NativeFileChooser),
+                Box::new(NativeFileChooser::new(notify)),
                 skins_dir,
             )))
         }),

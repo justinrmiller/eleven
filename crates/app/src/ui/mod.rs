@@ -23,7 +23,7 @@ use std::time::Duration;
 use egui::{Color32, Context, Event, Key, Popup, Ui, Vec2, ViewportCommand, WindowLevel};
 use eleven_core::{EntryId, PlaybackState};
 
-use crate::backend::FileChooser;
+use crate::backend::{FileChooser, FileRequest};
 
 /// How often the open skin browser re-reads the skins folder, in seconds.
 pub const SKINS_RESCAN_SECS: f64 = 1.0;
@@ -245,6 +245,9 @@ impl ElevenApp {
             .map_or(0.0, |t| (now - t).clamp(0.0, 0.25) as f32);
         self.last_time = Some(now);
         self.controller.update(dt);
+        if let Some((request, paths)) = self.chooser.poll() {
+            self.files_chosen(ctx, request, paths);
+        }
         self.state.blink = (self.state.blink + dt) % 1.0;
         let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
         let interval = match self.controller.state() {
@@ -291,6 +294,8 @@ impl ElevenApp {
     /// Draws one frame and handles input. [`ElevenApp::tick`] runs the player itself.
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // Before drawing: a text field gives up the keyboard as it takes Enter.
+        let typing = ctx.text_edit_focused();
         if let Some(skin) = self.state.pending_skin.take() {
             self.set_skin(&ctx, skin);
         }
@@ -331,7 +336,9 @@ impl ElevenApp {
         }
         self.refresh_skin_list(&ctx);
         actions.extend(dialogs::show(&ctx, &mut self.controller, &mut self.state));
-        actions.extend(self.keyboard(&ctx));
+        if !typing {
+            actions.extend(self.keyboard(&ctx));
+        }
         self.drag_and_drop(&ctx, ui);
         for action in actions {
             self.apply(&ctx, action);
@@ -353,6 +360,7 @@ impl ElevenApp {
         }
         // Except Enter, which presses the focused widget.
         let focused = ctx.memory(|m| m.focused().is_some());
+        let list_shown = self.controller.config().show_playlist;
         ctx.input(|i| {
             i.events
                 .iter()
@@ -368,6 +376,10 @@ impl ElevenApp {
                         ..
                     } => {
                         let action = shortcut(*key, *modifiers)?;
+                        if action == Action::RemoveSelected && !list_shown {
+                            // Nobody can see which rows that would remove.
+                            return None;
+                        }
                         let repeatable = matches!(
                             action,
                             Action::SeekBack
@@ -394,8 +406,7 @@ impl ElevenApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            let n = self.controller.add_paths(&dropped);
-            self.controller.show_message(&format!("Added {n} item(s)"));
+            self.controller.add_paths_and_report(&dropped, "item(s)");
         }
         if self.state.drop_hover {
             ui.painter().rect_stroke(
@@ -443,8 +454,37 @@ impl ElevenApp {
         }
     }
 
-    fn start_dir(&self) -> Option<PathBuf> {
-        self.controller.config().last_directory.clone()
+    /// Opens a file dialog; [`ElevenApp::files_chosen`] is called with the answer.
+    fn ask_for_files(&mut self, request: FileRequest) {
+        let start = match request {
+            FileRequest::LoadSkin => self.skins_dir.clone(),
+            _ => self.controller.config().last_directory.clone(),
+        };
+        if !self.chooser.open(request, start.as_deref()) {
+            self.controller
+                .show_message("Another file dialog is still open");
+        }
+    }
+
+    /// Acts on the answer to a file dialog (no paths if it was cancelled).
+    fn files_chosen(&mut self, ctx: &Context, request: FileRequest, paths: Vec<PathBuf>) {
+        let c = &mut self.controller;
+        let Some(first) = paths.first() else {
+            return;
+        };
+        match request {
+            FileRequest::AddFiles => {
+                let was_empty = c.playlist().is_empty();
+                c.add_paths(&paths);
+                if was_empty && !c.is_active() {
+                    c.play();
+                }
+            }
+            FileRequest::AddFolder => c.add_paths_and_report(&paths, "file(s)"),
+            FileRequest::LoadPlaylist => c.replace_playlist(&paths),
+            FileRequest::SavePlaylist => c.save_playlist_as(first),
+            FileRequest::LoadSkin => self.set_skin(ctx, paths.into_iter().next()),
+        }
     }
 
     fn first_selected(&self) -> Option<usize> {
@@ -495,6 +535,10 @@ impl ElevenApp {
                         .map(|r| r.right_top() + Vec2::new(8.0, 0.0));
                 }
                 self.state.show_skins = true;
+                // It may be open already: minimized, or behind other windows.
+                for command in [ViewportCommand::Minimized(false), ViewportCommand::Focus] {
+                    ctx.send_viewport_cmd_to(dialogs::skins_viewport(), command);
+                }
             }
             Action::About => self.state.show_about = true,
             Action::FileInfo => {
@@ -505,46 +549,11 @@ impl ElevenApp {
                     .map(eleven_core::Entry::id)
                     .or_else(|| self.controller.displayed_id());
             }
-            Action::AddFiles => {
-                let start = self.start_dir();
-                if let Some(files) = self.chooser.pick_files(start.as_deref()) {
-                    let was_empty = self.controller.playlist().is_empty();
-                    self.controller.add_paths(&files);
-                    if was_empty && self.controller.state() == PlaybackState::Stopped {
-                        self.controller.play();
-                    }
-                }
-            }
-            Action::AddFolder => {
-                let start = self.start_dir();
-                if let Some(dir) = self.chooser.pick_folder(start.as_deref()) {
-                    let n = self.controller.add_paths(&[dir]);
-                    self.controller.show_message(&format!("Added {n} file(s)"));
-                }
-            }
-            Action::LoadPlaylist => {
-                let start = self.start_dir();
-                if let Some(files) = self.chooser.pick_files(start.as_deref()) {
-                    self.controller.playlist_mut().clear();
-                    self.controller.add_paths(&files);
-                }
-            }
-            Action::SavePlaylist => {
-                let start = self.start_dir();
-                if let Some(path) = self.chooser.save_playlist(start.as_deref()) {
-                    let msg = match self.controller.save_playlist(&path) {
-                        Ok(()) => "Playlist saved".to_owned(),
-                        Err(e) => format!("Cannot save playlist: {e}"),
-                    };
-                    self.controller.show_message(&msg);
-                }
-            }
-            Action::LoadSkin => {
-                let start = self.skins_dir.clone();
-                if let Some(path) = self.chooser.pick_skin(start.as_deref()) {
-                    self.set_skin(ctx, Some(path));
-                }
-            }
+            Action::AddFiles => self.ask_for_files(FileRequest::AddFiles),
+            Action::AddFolder => self.ask_for_files(FileRequest::AddFolder),
+            Action::LoadPlaylist => self.ask_for_files(FileRequest::LoadPlaylist),
+            Action::SavePlaylist => self.ask_for_files(FileRequest::SavePlaylist),
+            Action::LoadSkin => self.ask_for_files(FileRequest::LoadSkin),
             Action::Minimize => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 self.state.minimized_lost_focus = Some(false);

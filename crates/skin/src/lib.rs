@@ -112,14 +112,21 @@ impl Skin {
     /// Loads a skin from the bytes of a zip archive.
     ///
     /// # Errors
-    /// Fails if the archive is invalid, a bitmap cannot be decoded, or a sheet required for the
-    /// main window is missing.
+    /// Fails if the archive is invalid, or a sheet required for the main window is missing or
+    /// cannot be decoded. Without a usable optional sheet the host draws that part itself.
     pub fn from_bytes(name: &str, bytes: &[u8]) -> Result<Self, SkinError> {
         let files = read_archive(bytes)?;
         let mut sheets = HashMap::new();
         for sheet in Sheet::ALL {
-            if let Some(data) = files.get(sheet.file_name()) {
-                sheets.insert(sheet, decode_bitmap(sheet.file_name(), data)?);
+            let Some(data) = files.get(sheet.file_name()) else {
+                continue;
+            };
+            match decode_bitmap(sheet.file_name(), data) {
+                Ok(bitmap) => {
+                    sheets.insert(sheet, bitmap);
+                }
+                Err(e) if Sheet::REQUIRED.contains(&sheet) => return Err(e),
+                Err(_) => {}
             }
         }
         for sheet in Sheet::REQUIRED {
@@ -189,37 +196,62 @@ impl Skin {
     }
 }
 
-/// Reads every member of the archive into a map keyed by lower-case file name (directories are
-/// ignored; the shallowest match wins when names repeat).
+/// Whether a skin file of this (lower-case) name is of any use here.
+fn is_used(name: &str) -> bool {
+    matches!(name, "pledit.txt" | "viscolor.txt")
+        || Sheet::ALL.iter().any(|sheet| sheet.file_name() == name)
+}
+
+/// Reads the archive's sheets and text files into a map keyed by lower-case file name (the
+/// shallowest match wins when names repeat). Other members are not read, and only the required
+/// sheets have to be readable: a damaged or oddly compressed extra does not cost the skin.
 fn read_archive(bytes: &[u8]) -> Result<HashMap<String, Vec<u8>>, SkinError> {
     let mut zip =
         zip::ZipArchive::new(Cursor::new(bytes)).map_err(|e| SkinError::Archive(e.to_string()))?;
     let mut files: HashMap<String, (usize, Vec<u8>)> = HashMap::new();
     for i in 0..zip.len() {
-        let mut member = zip
-            .by_index(i)
-            .map_err(|e| SkinError::Archive(e.to_string()))?;
-        if member.is_dir() || member.size() > MAX_MEMBER_BYTES {
-            continue;
-        }
-        let Ok(full) = member.name().map(|n| n.replace('\\', "/")) else {
+        let Ok(Ok(full)) = zip
+            .by_index_raw(i)
+            .map(|m| m.name().map(|n| n.replace('\\', "/")))
+        else {
             continue;
         };
         let depth = full.matches('/').count();
         let Some(base) = full.rsplit('/').next().map(str::to_ascii_lowercase) else {
             continue;
         };
-        if base.is_empty() || files.get(&base).is_some_and(|(d, _)| *d <= depth) {
+        if !is_used(&base) || files.get(&base).is_some_and(|(d, _)| *d <= depth) {
             continue;
         }
-        let mut data = Vec::new();
-        member
-            .by_ref()
-            .take(MAX_MEMBER_BYTES)
-            .read_to_end(&mut data)?;
-        files.insert(base, (depth, data));
+        match read_member(&mut zip, i) {
+            Ok(Some(data)) => {
+                files.insert(base, (depth, data));
+            }
+            Ok(None) => {}
+            Err(e) if Sheet::REQUIRED.iter().any(|s| s.file_name() == base) => return Err(e),
+            Err(_) => {}
+        }
     }
     Ok(files.into_iter().map(|(k, (_, v))| (k, v)).collect())
+}
+
+/// The data of one member; `None` for a directory or an absurdly large file.
+fn read_member(
+    zip: &mut zip::ZipArchive<Cursor<&[u8]>>,
+    index: usize,
+) -> Result<Option<Vec<u8>>, SkinError> {
+    let mut member = zip
+        .by_index(index)
+        .map_err(|e| SkinError::Archive(e.to_string()))?;
+    if member.is_dir() || member.size() > MAX_MEMBER_BYTES {
+        return Ok(None);
+    }
+    let mut data = Vec::new();
+    member
+        .by_ref()
+        .take(MAX_MEMBER_BYTES)
+        .read_to_end(&mut data)?;
+    Ok(Some(data))
 }
 
 fn decode_bitmap(name: &str, data: &[u8]) -> Result<Bitmap, SkinError> {
@@ -370,6 +402,40 @@ mod tests {
             Skin::load(&dir.path().join("missing.wsz")),
             Err(SkinError::Io(_))
         ));
+    }
+
+    #[test]
+    fn unusable_extras_do_not_cost_the_skin() {
+        // Members whose data does not match their checksum.
+        let with_damaged = |name: &str, sheet: Sheet| {
+            let skin = SyntheticSkin {
+                omit: vec![sheet],
+                ..Default::default()
+            };
+            let mut zip = zip::ZipWriter::new_append(Cursor::new(skin.build())).unwrap();
+            let stored = zip::write::SimpleFileOptions::default()
+                .compression_method(zip::CompressionMethod::Stored);
+            let data = b"made by someone in 1999, enjoy!";
+            zip.start_file(name, stored).unwrap();
+            std::io::Write::write_all(&mut zip, data).unwrap();
+            let mut bytes = zip.finish().unwrap().into_inner();
+            let at = bytes.windows(data.len()).position(|w| w == data).unwrap();
+            bytes[at] ^= 0xff;
+            Skin::from_bytes("x", &bytes)
+        };
+        assert!(with_damaged("readme.txt", Sheet::Pledit).is_ok());
+        let skin = with_damaged("eqmain.bmp", Sheet::Eqmain).unwrap();
+        assert!(!skin.has_equalizer() && skin.has_playlist());
+        assert!(with_damaged("main.bmp", Sheet::Main).is_err());
+
+        // A sheet the player can do without.
+        let bytes = SyntheticSkin {
+            corrupt: Some(Sheet::Eqmain),
+            ..Default::default()
+        }
+        .build();
+        let skin = Skin::from_bytes("x", &bytes).unwrap();
+        assert!(!skin.has_equalizer() && skin.has_playlist());
     }
 
     #[test]

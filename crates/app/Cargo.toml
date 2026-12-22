@@ -29,6 +29,7 @@ souvlaki.workspace = true
 [dev-dependencies]
 egui_kittest.workspace = true
 tempfile.workspace = true
+fastrand.workspace = true
 
 [lints]
 workspace = true

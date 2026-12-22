@@ -1235,6 +1235,7 @@ dependencies = [
  "eleven-core",
  "eleven-skin",
  "env_logger",
+ "fastrand",
  "log",
  "rfd",
  "souvlaki",

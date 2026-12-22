@@ -67,13 +67,15 @@ impl Location {
 
     /// The full path or URL as a string, as written to playlist files.
     ///
-    /// A path that is not valid UTF-8 (a file name in a legacy encoding) is written as a
-    /// percent-encoded `file://` URL, which [`Location::parse`] turns back into the same bytes.
+    /// A path that a line of text cannot carry is written as a percent-encoded `file://` URL,
+    /// which [`Location::parse`] turns back into the same bytes: one that is not valid UTF-8 (a
+    /// file name in a legacy encoding), contains a line break, or starts or ends with a space.
     #[must_use]
     pub fn as_playlist_string(&self) -> String {
         match self {
             Self::File(path) => path
                 .to_str()
+                .filter(|s| s.trim() == *s && !s.contains(['\n', '\r']))
                 .map_or_else(|| file_url(path), ToOwned::to_owned),
             Self::Url(url) => url.clone(),
         }
@@ -126,7 +128,7 @@ fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
 }
 
 /// A `file://` URL for `path`, percent-encoding every byte except unreserved characters and
-/// `/`. Only used for paths that are not valid UTF-8.
+/// `/`. Only used for paths that do not fit on a line of a playlist file.
 fn file_url(path: &Path) -> String {
     #[cfg(unix)]
     let bytes = {
@@ -228,11 +230,22 @@ pub struct TotalDuration {
     pub has_unknown: bool,
 }
 
+/// Where a removed current track stood: the nearest remaining entry before it, in each play
+/// order (`None`: it was the first).
+#[derive(Debug, Clone, Copy, Default)]
+struct Gap {
+    listed: Option<EntryId>,
+    shuffled: Option<EntryId>,
+}
+
 /// An ordered list of tracks with selection, a current track, and shuffle/repeat navigation.
 #[derive(Debug, Clone)]
 pub struct Playlist {
     entries: Vec<Entry>,
     current: Option<EntryId>,
+    /// Set when the current track is removed (it may well be playing still), so that the next
+    /// track is the one that followed it and not the first of the list.
+    gap: Gap,
     anchor: Option<usize>,
     shuffle: bool,
     repeat: bool,
@@ -265,6 +278,7 @@ impl Playlist {
         Self {
             entries: Vec::new(),
             current: None,
+            gap: Gap::default(),
             anchor: None,
             shuffle: false,
             repeat: false,
@@ -385,7 +399,7 @@ impl Playlist {
         );
         // Insert the new id at a random point after the current track in the shuffle order,
         // so newly added songs are still "to come" without restarting the shuffle.
-        let start = self.current_shuffle_pos().map_or(0, |p| p + 1);
+        let start = self.shuffle_pos().map_or(0, |p| p + 1);
         let pos = self.rng.usize(start..=self.shuffle_order.len());
         self.shuffle_order.insert(pos, id);
         self.anchor = None;
@@ -394,8 +408,8 @@ impl Playlist {
 
     /// Removes the entries at the given indices (out-of-range indices are ignored).
     ///
-    /// If the current track is removed the playlist has no current track afterwards; the next
-    /// call to [`Playlist::next_track`] starts from the beginning of the play order.
+    /// If the current track is removed the playlist has no current track afterwards, but it
+    /// remembers the place: [`Playlist::next_track`] goes on with the entry that followed.
     pub fn remove_indices(&mut self, indices: &[usize]) {
         let mut doomed = vec![false; self.entries.len()];
         for &i in indices {
@@ -403,42 +417,50 @@ impl Playlist {
                 *flag = true;
             }
         }
-        let mut i = 0;
-        self.entries.retain(|_| {
-            let keep = !doomed[i];
-            i += 1;
-            keep
-        });
-        self.after_removal();
+        self.remove(&doomed);
     }
 
     /// Removes all selected entries.
     pub fn remove_selected(&mut self) {
-        self.entries.retain(|e| !e.selected);
-        self.after_removal();
+        let doomed: Vec<bool> = self.entries.iter().map(|e| e.selected).collect();
+        self.remove(&doomed);
     }
 
     /// Removes all entries that are *not* selected.
     pub fn crop(&mut self) {
-        self.entries.retain(|e| e.selected);
-        self.after_removal();
+        let doomed: Vec<bool> = self.entries.iter().map(|e| !e.selected).collect();
+        self.remove(&doomed);
     }
 
     /// Removes every entry.
     pub fn clear(&mut self) {
-        self.entries.clear();
-        self.after_removal();
+        let doomed = vec![true; self.entries.len()];
+        self.remove(&doomed);
     }
 
-    fn after_removal(&mut self) {
+    /// Removes the entries flagged in `doomed` (one flag per entry).
+    fn remove(&mut self, doomed: &[bool]) {
         // A set keeps this linear: removing from a 20 000-entry list must not stall the UI.
-        let remaining: HashSet<EntryId> = self.entries.iter().map(|e| e.id).collect();
-        self.shuffle_order.retain(|id| remaining.contains(id));
-        if let Some(id) = self.current
-            && self.index_of(id).is_none()
-        {
+        let kept: HashSet<EntryId> = self
+            .entries
+            .iter()
+            .zip(doomed)
+            .filter(|(_, doomed)| !**doomed)
+            .map(|(e, _)| e.id)
+            .collect();
+        if self.current.is_none_or(|id| !kept.contains(&id)) {
+            // The current track goes, or the gap it left before moves to an earlier entry.
+            let nearest = |upto: Option<usize>, id_at: &dyn Fn(usize) -> EntryId| {
+                (0..=upto?).rev().map(id_at).find(|id| kept.contains(id))
+            };
+            self.gap = Gap {
+                listed: nearest(self.list_pos(), &|i| self.entries[i].id),
+                shuffled: nearest(self.shuffle_pos(), &|i| self.shuffle_order[i]),
+            };
             self.current = None;
         }
+        self.entries.retain(|e| kept.contains(&e.id));
+        self.shuffle_order.retain(|id| kept.contains(id));
         self.anchor = None;
     }
 
@@ -658,17 +680,58 @@ impl Playlist {
         if self.current != Some(id)
             && let Some(from) = self.shuffle_order.iter().position(|&s| s == id)
         {
-            self.shuffle_order.remove(from);
-            let to = self.current_shuffle_pos().map_or(0, |p| p + 1);
-            self.shuffle_order.insert(to, id);
+            let after = self.shuffle_pos().map(|p| self.shuffle_order[p]);
+            // Already there when it is the very entry a gap points at.
+            if after != Some(id) {
+                self.shuffle_order.remove(from);
+                let to = after
+                    .and_then(|a| self.shuffle_order.iter().position(|&s| s == a))
+                    .map_or(0, |p| p + 1);
+                self.shuffle_order.insert(to, id);
+            }
         }
-        self.current = Some(id);
+        self.make_current(id);
         Some(id)
     }
 
     /// Clears the current track.
     pub fn clear_current(&mut self) {
         self.current = None;
+        self.gap = Gap::default();
+    }
+
+    fn make_current(&mut self, id: EntryId) {
+        self.current = Some(id);
+        self.gap = Gap::default();
+    }
+
+    /// Index of the entry Play starts when nothing is playing: the current track; without one,
+    /// the entry after the place a removed current track left; else the first in play order.
+    #[must_use]
+    pub fn play_target(&self) -> Option<usize> {
+        if let Some(i) = self.current_index() {
+            return Some(i);
+        }
+        if self.shuffle {
+            let next = self.shuffle_pos().map_or(0, |p| p + 1);
+            let id = self
+                .shuffle_order
+                .get(next)
+                .or_else(|| self.shuffle_order.first())?;
+            self.index_of(*id)
+        } else {
+            let next = self.list_pos().map_or(0, |p| p + 1);
+            (next < self.entries.len())
+                .then_some(next)
+                .or((!self.entries.is_empty()).then_some(0))
+        }
+    }
+
+    /// Makes the [`Playlist::play_target`] current, without changing the play order.
+    pub fn start(&mut self) -> Option<EntryId> {
+        let id = self.entries.get(self.play_target()?)?.id;
+        self.make_current(id);
+        Some(id)
     }
 
     /// Advances to the next track according to shuffle/repeat and makes it current.
@@ -680,7 +743,7 @@ impl Playlist {
             return None;
         }
         let next_id = if self.shuffle {
-            match self.current_shuffle_pos() {
+            match self.shuffle_pos() {
                 None => self.shuffle_order[0],
                 Some(p) if p + 1 < self.shuffle_order.len() => self.shuffle_order[p + 1],
                 Some(_) if self.repeat => {
@@ -690,14 +753,14 @@ impl Playlist {
                 Some(_) => return None,
             }
         } else {
-            match self.current_index() {
+            match self.list_pos() {
                 None => self.entries[0].id,
                 Some(i) if i + 1 < self.entries.len() => self.entries[i + 1].id,
                 Some(_) if self.repeat => self.entries[0].id,
                 Some(_) => return None,
             }
         };
-        self.current = Some(next_id);
+        self.make_current(next_id);
         self.current_index()
     }
 
@@ -710,27 +773,36 @@ impl Playlist {
         }
         let prev_id = if self.shuffle {
             let last = self.shuffle_order.len() - 1;
-            match self.current_shuffle_pos() {
+            match self.shuffle_pos() {
                 None => self.shuffle_order[0],
+                // The entry before the place the removed current track left.
+                Some(p) if self.current.is_none() => self.shuffle_order[p],
                 Some(0) if self.repeat => self.shuffle_order[last],
                 Some(0) => return None,
                 Some(p) => self.shuffle_order[p - 1],
             }
         } else {
             let last = self.entries.len() - 1;
-            match self.current_index() {
+            match self.list_pos() {
                 None => self.entries[0].id,
+                Some(i) if self.current.is_none() => self.entries[i].id,
                 Some(0) if self.repeat => self.entries[last].id,
                 Some(0) => return None,
                 Some(i) => self.entries[i - 1].id,
             }
         };
-        self.current = Some(prev_id);
+        self.make_current(prev_id);
         self.current_index()
     }
 
-    fn current_shuffle_pos(&self) -> Option<usize> {
-        let id = self.current?;
+    /// Position in the list of the current track, or of the entry before the gap it left.
+    fn list_pos(&self) -> Option<usize> {
+        self.index_of(self.current.or(self.gap.listed)?)
+    }
+
+    /// Position in the shuffle order of the current track, or of the entry before the gap.
+    fn shuffle_pos(&self) -> Option<usize> {
+        let id = self.current.or(self.gap.shuffled)?;
         self.shuffle_order.iter().position(|&s| s == id)
     }
 
@@ -744,6 +816,8 @@ impl Playlist {
             order.swap(0, pos);
         }
         self.shuffle_order = order;
+        // A gap has no place in the new order: it starts from the top.
+        self.gap.shuffled = None;
     }
 
     /// Draws a new play order for the next lap, avoiding replaying the current track first.
@@ -1097,9 +1171,35 @@ mod tests {
         p.remove_indices(&[1, 99]);
         assert_eq!(p.len(), 2);
         assert_eq!(p.current_index(), None);
-        assert_eq!(p.next_track(), Some(0));
+        assert_eq!(p.play_target(), Some(1), "the entry that followed it");
+        assert_eq!(p.next_track(), Some(1));
         p.clear_current();
         assert_eq!(p.current(), None);
+        assert_eq!(p.play_target(), Some(0));
+    }
+
+    #[test]
+    fn a_removed_current_track_keeps_its_place() {
+        let mut p = playlist(6);
+        p.set_current(3);
+        p.remove_indices(&[3]); // 0 1 2 | 4 5
+        assert_eq!(p.clone().prev_track(), Some(2));
+        assert_eq!(p.clone().next_track(), Some(3));
+        // Removing the neighbours moves the place, not past the entries that are left.
+        p.remove_indices(&[2, 3]); // 0 1 | 5
+        assert_eq!(p.clone().prev_track(), Some(1));
+        assert_eq!(p.clone().next_track(), Some(2));
+        // Nothing follows: the list has ended, unless it repeats. Play starts at the top.
+        p.remove_indices(&[2]); // 0 1 |
+        assert_eq!(p.clone().next_track(), None);
+        assert_eq!(p.play_target(), Some(0));
+        p.set_repeat(true);
+        assert_eq!(p.clone().next_track(), Some(0));
+        // A new list starts at its first entry.
+        p.clear();
+        p.push(file("x"));
+        p.push(file("y"));
+        assert_eq!(p.next_track(), Some(0));
     }
 
     #[test]
@@ -1325,6 +1425,46 @@ mod tests {
 
     proptest! {
         #[test]
+        fn removing_tracks_never_changes_what_plays_next(
+            seed in any::<u64>(),
+            shuffle in any::<bool>(),
+            current in 0usize..12,
+            doomed in proptest::collection::vec(proptest::collection::vec(0usize..12, 0..5), 1..4),
+        ) {
+            let mut p = Playlist::with_seed(seed);
+            for i in 0..12 {
+                p.push(file(&i.to_string()));
+            }
+            p.set_shuffle(shuffle);
+            p.set_current(current);
+            let id = p.current_id().unwrap();
+            let order: Vec<EntryId> = if shuffle {
+                p.shuffle_order().to_vec()
+            } else {
+                p.entries().iter().map(Entry::id).collect()
+            };
+            let at = order.iter().position(|&o| o == id).unwrap();
+            p.remove_indices(&[current]);
+            for batch in doomed {
+                p.remove_indices(&batch);
+            }
+            let left = |o: &&EntryId| p.index_of(**o).is_some();
+            let next = order[at + 1..].iter().find(left).copied();
+            let prev = order[..at].iter().rev().find(left).copied();
+            let mut q = p.clone();
+            q.next_track();
+            prop_assert_eq!(q.current_id(), next);
+            if prev.is_some() {
+                let mut q = p.clone();
+                q.prev_track();
+                prop_assert_eq!(q.current_id(), prev);
+            }
+            // Play starts the same track that would have come next, or else the first.
+            let target = p.play_target().and_then(|i| p.get(i)).map(Entry::id);
+            prop_assert_eq!(target, next.or_else(|| order.iter().find(left).copied()));
+        }
+
+        #[test]
         fn invariants_hold_under_random_operations(
             seed in any::<u64>(),
             ops in proptest::collection::vec(op_strategy(), 0..80),
@@ -1364,6 +1504,8 @@ mod tests {
                 // Ids are unique.
                 ids.dedup();
                 prop_assert_eq!(ids.len(), p.len());
+                // Play always has something to start.
+                prop_assert_eq!(p.play_target().is_some(), !p.is_empty());
                 // With entries present and repeat on, next() always yields a track.
                 if p.repeat() && !p.is_empty() {
                     let mut probe = p.clone();

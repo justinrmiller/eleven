@@ -160,10 +160,8 @@ pub fn show(
         auto,
         widgets::pressed(&auto_resp),
     );
-    if auto_resp
-        .on_hover_text("AUTO: load the preset saved for each track (Presets > Save auto-preset)")
-        .clicked()
-    {
+    let hint = "AUTO: load the preset saved for each track (Presets > Save auto-preset)";
+    if widgets::hover_text(auto_resp, hint).clicked() {
         ctl.set_eq_auto(!auto);
     }
 

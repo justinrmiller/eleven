@@ -49,7 +49,7 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
     let Some(dialog) = st.jump.as_mut() else {
         return;
     };
-    let results = ctl.playlist().search(&dialog.query);
+    let mut results = ctl.playlist().search(&dialog.query);
     let (up, down, enter) = ctx.input(|i| {
         (
             i.key_pressed(Key::ArrowUp),
@@ -66,6 +66,8 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
         dialog.selected = dialog.selected.saturating_sub(1);
     }
     dialog.selected = dialog.selected.min(last);
+    // Bring the highlight into view when it moves, and otherwise leave the wheel alone.
+    let mut reveal = up || down;
     let mut chosen = None;
     let modal = Modal::new(Id::unique("jump_dialog")).show(ctx, |ui| {
         ui.set_width(240.0);
@@ -77,7 +79,10 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
         );
         edit.request_focus();
         if edit.changed() {
+            // Search again right away: Enter may come in the same frame as the last letter.
+            results = ctl.playlist().search(&dialog.query);
             dialog.selected = 0;
+            reveal = true;
         }
         ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
             for (n, &index) in results.iter().take(MAX_RESULTS).enumerate() {
@@ -86,7 +91,7 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
                 };
                 let label = format!("{}. {}", index + 1, entry.display_title());
                 let r = ui.selectable_label(n == dialog.selected, label);
-                if n == dialog.selected {
+                if reveal && n == dialog.selected {
                     r.scroll_to_me(None);
                 }
                 if r.clicked() {
@@ -268,6 +273,12 @@ pub fn any_open(st: &UiState) -> bool {
     modal_open(st) || st.show_prefs || st.show_about || st.info.is_some()
 }
 
+/// Identifies the skin browser's window.
+#[must_use]
+pub fn skins_viewport() -> ViewportId {
+    ViewportId::from_hash_of("eleven-skins")
+}
+
 /// The skin browser, in its own window next to the player: the built-in look, the skins
 /// folder's `.wsz` files and any skin loaded from elsewhere. Choosing a skin applies it at once
 /// and the browser stays open, so skins can be compared on the player beside it.
@@ -285,20 +296,16 @@ fn skins(ctx: &Context, ctl: &Controller, st: &mut UiState, actions: &mut Vec<Ac
     if let Some(pos) = st.skins_window_pos {
         builder = builder.with_position(pos);
     }
-    let close = ctx.show_viewport_immediate(
-        ViewportId::from_hash_of("eleven-skins"),
-        builder,
-        |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                skins_content(ui, ctl, st, actions, &mut close);
-            } else {
-                egui::Frame::central_panel(ui.style())
-                    .show(ui, |ui| skins_content(ui, ctl, st, actions, &mut close));
-            }
-            close || ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
-        },
-    );
+    let close = ctx.show_viewport_immediate(skins_viewport(), builder, |ui, class| {
+        let mut close = false;
+        if class == ViewportClass::EmbeddedWindow {
+            skins_content(ui, ctl, st, actions, &mut close);
+        } else {
+            egui::Frame::central_panel(ui.style())
+                .show(ui, |ui| skins_content(ui, ctl, st, actions, &mut close));
+        }
+        close || ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+    });
     if close {
         st.show_skins = false;
     }
@@ -364,11 +371,7 @@ fn file_info(ctx: &Context, ctl: &Controller, st: &mut UiState) {
     let Some(id) = st.info else {
         return;
     };
-    let Some((index, entry)) = ctl
-        .playlist()
-        .index_of(id)
-        .and_then(|i| ctl.playlist().get(i).map(|e| (i, e)))
-    else {
+    let Some(entry) = ctl.entry(id) else {
         // The entry was removed.
         st.info = None;
         return;
@@ -397,7 +400,7 @@ fn file_info(ctx: &Context, ctl: &Controller, st: &mut UiState) {
                     ui.label("Length");
                     ui.label(format_optional_duration(entry.duration));
                     ui.end_row();
-                    if ctl.playlist().current_index() == Some(index)
+                    if ctl.playing_entry().is_some_and(|e| e.id() == id)
                         && let Some(info) = ctl.track_info()
                     {
                         ui.label("Codec");

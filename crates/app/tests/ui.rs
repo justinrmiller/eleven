@@ -1,6 +1,7 @@
 //! UI tests: drive the real egui UI headlessly with egui_kittest and fake backends.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -596,7 +597,7 @@ fn file_dialogs_add_and_save() {
         files: Some(vec![song.clone()]),
         folder: Some(dir.path().to_owned()),
         save: Some(dir.path().join("out.m3u")),
-        skin: None,
+        ..FakeChooser::default()
     };
     let mut r = rig_with(Config::default(), 0, chooser, None);
     r.click("Open");
@@ -1189,4 +1190,139 @@ fn egui_is_configured_for_the_player() {
     }
     // Double size is the only zoom.
     assert!((ctx.zoom_factor() - 1.0).abs() < f32::EPSILON);
+}
+
+#[test]
+fn the_wheel_scrolls_the_jump_list() {
+    let mut r = rig(100);
+    r.key(Key::J);
+    let top = |r: &Rig| {
+        // The playlist behind the dialog has a row with this name too.
+        let rows = r.harness.query_all_by_label("1. Fake Artist - Title of 00");
+        rows.last().unwrap().rect().top()
+    };
+    let start = top(&r);
+    r.point(r.harness.ctx.content_rect().center());
+    r.wheel(-300.0);
+    let scrolled = top(&r);
+    assert!(scrolled < start - 200.0, "{start} -> {scrolled}");
+    r.harness.run_steps(30);
+    assert!((top(&r) - scrolled).abs() < 1.0, "it stays there");
+    // Moving the highlight brings it back into view.
+    r.key(Key::ArrowDown);
+    r.harness.run_steps(60);
+    assert!(top(&r) > scrolled + 200.0);
+}
+
+#[test]
+fn enter_right_after_the_last_letter_jumps_to_the_new_result() {
+    let mut r = rig(6);
+    r.key(Key::J);
+    // Both in one frame, as when a fast typist meets a slow frame.
+    let events = &mut r.harness.input_mut().events;
+    events.push(Event::Text("of 03".into()));
+    events.push(Event::Key {
+        key: Key::Enter,
+        physical_key: None,
+        pressed: true,
+        repeat: false,
+        modifiers: Modifiers::NONE,
+    });
+    r.harness.run_steps(2);
+    assert_eq!(r.plays(), [file(3)]);
+}
+
+#[test]
+fn enter_in_preferences_only_ends_the_edit() {
+    let mut r = rig(6);
+    r.click("3. Fake Artist - Title of 02");
+    r.key_mod(cmd(), Key::P);
+    let rows = r.harness.get_by_role(egui::accesskit::Role::SpinButton);
+    let pos = rows.rect().center();
+    r.press_at(pos);
+    r.harness.event(Event::Text("12".into()));
+    r.harness.run_steps(2);
+    r.key(Key::Enter);
+    assert_eq!(r.app().controller.config().playlist_rows, 12);
+    assert_eq!(r.plays(), [], "the selected track does not start");
+    r.key(Key::Enter);
+    assert_eq!(r.plays(), [file(2)], "the next Enter is a shortcut again");
+}
+
+#[test]
+fn delete_leaves_a_hidden_playlist_alone() {
+    let mut r = rig(3);
+    r.click("2. Fake Artist - Title of 01");
+    r.click("Playlist");
+    r.key(Key::Delete);
+    r.key(Key::Backspace);
+    assert_eq!(r.app().controller.playlist().len(), 3);
+    r.click("Playlist");
+    r.key(Key::Backspace);
+    assert_eq!(r.app().controller.playlist().len(), 2);
+}
+
+#[test]
+fn the_player_goes_on_while_a_file_dialog_is_open() {
+    let dir = tempfile::tempdir().unwrap();
+    let song = dir.path().join("song.mp3");
+    std::fs::write(&song, b"").unwrap();
+    let chooser = FakeChooser {
+        files: Some(vec![song.clone()]),
+        thinking: Arc::new(AtomicBool::new(true)),
+        ..FakeChooser::default()
+    };
+    let thinking = Arc::clone(&chooser.thinking);
+    let mut r = rig_with(Config::default(), 2, chooser, None);
+    r.click("Play");
+    r.click("Open");
+    // The track ends while the user looks for files.
+    r.backend.lock().unwrap().state = PlaybackState::Stopped;
+    r.backend.lock().unwrap().events.push(PlayerEvent::Finished);
+    r.harness.run_steps(2);
+    assert_eq!(r.plays(), [file(0), file(1)]);
+    r.key_mod(cmd(), Key::S);
+    assert!(r.app().controller.title_text().contains("still open"));
+    thinking.store(false, Ordering::Relaxed);
+    r.harness.run_steps(2);
+    let list = r.app().controller.playlist();
+    assert_eq!(list.len(), 3);
+    assert_eq!(list.get(2).unwrap().location, Location::File(song));
+    // Cancelling changes nothing, and the next dialog can open.
+    r.key_mod(cmd(), Key::S);
+    r.key_mod(cmd(), Key::O);
+    assert_eq!(r.app().controller.playlist().len(), 1);
+}
+
+#[test]
+fn file_info_stays_with_a_playing_track_that_was_removed() {
+    let mut r = rig(3);
+    r.play_100_seconds();
+    r.app_mut().controller.playlist_mut().remove_indices(&[0]);
+    r.click("File info (I)");
+    r.harness.run_steps(20); // the window fades in
+    assert!(r.exists("Title of 00") && r.exists("44100 Hz"));
+    r.key(Key::V); // stop (the window covers the button)
+    r.harness.run_steps(20); // and out
+    assert!(!r.exists("File info"));
+}
+
+#[test]
+fn tooltips_go_when_a_dialog_opens_over_them() {
+    for (label, tooltip) in [
+        ("600 Hz", "600 Hz: +0.0 dB (double-click to reset)"),
+        ("Open", "Add files (L)"),
+    ] {
+        let mut r = rig(3);
+        r.point(r.at(label, 0.5, 0.5));
+        r.harness.run_steps(60);
+        assert!(r.exists(tooltip), "{label}");
+        // The pointer stays where it is: over the dialog now.
+        r.key(Key::J);
+        r.harness.run_steps(2);
+        assert!(!r.exists(tooltip), "{label}");
+        r.key(Key::Escape);
+        r.harness.run_steps(60);
+        assert!(r.exists(tooltip), "{label}");
+    }
 }

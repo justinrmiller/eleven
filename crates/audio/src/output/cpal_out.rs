@@ -133,6 +133,9 @@ fn start_stream(device_name: Option<&str>, shared: Arc<Shared>) -> Result<Starte
         SampleFormat::F32 => build_f32(&device, config, renderer, on_error),
         SampleFormat::I16 => build::<i16>(&device, config, renderer, on_error),
         SampleFormat::U16 => build::<u16>(&device, config, renderer, on_error),
+        // 24-bit USB sound cards, when chosen by name.
+        SampleFormat::I24 => build::<cpal::I24>(&device, config, renderer, on_error),
+        SampleFormat::U24 => build::<cpal::U24>(&device, config, renderer, on_error),
         SampleFormat::I32 => build::<i32>(&device, config, renderer, on_error),
         SampleFormat::U32 => build::<u32>(&device, config, renderer, on_error),
         SampleFormat::F64 => build::<f64>(&device, config, renderer, on_error),

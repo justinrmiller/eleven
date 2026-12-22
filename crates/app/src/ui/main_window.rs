@@ -178,7 +178,8 @@ pub fn show(
         ctl.toggle_time_mode();
     }
     let clock_text = format_duration(ctl.position());
-    clock_resp.on_hover_text(format!("{clock_text} (click: elapsed/remaining)"));
+    let hint = format!("{clock_text} (click: elapsed/remaining)");
+    widgets::hover_text(clock_resp, hint);
     let state = ctl.state();
     // While paused the digits blink, as in XMMS.
     let blank = state == PlaybackState::Paused && (st.blink % 1.0) > 0.5;
@@ -225,10 +226,8 @@ pub fn show(
 
     // Visualiser (click cycles mode).
     let vis_rect = l::vis(origin);
-    if widgets::button(ui, Id::unique("vis"), vis_rect, "Visualizer")
-        .on_hover_text("Click to change visualization")
-        .clicked()
-    {
+    let vis = widgets::button(ui, Id::unique("vis"), vis_rect, "Visualizer");
+    if widgets::hover_text(vis, "Click to change visualization").clicked() {
         ctl.cycle_vis_mode();
     }
     draw_vis(&painter, vis_rect, ctl, look);
@@ -370,7 +369,7 @@ pub fn show(
         Glyph::Eject,
         widgets::pressed(&eject),
     );
-    if eject.on_hover_text("Add files (L)").clicked() {
+    if widgets::hover_text(eject, "Add files (L)").clicked() {
         actions.push(Action::AddFiles);
     }
 

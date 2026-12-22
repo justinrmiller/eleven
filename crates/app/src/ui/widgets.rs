@@ -1,7 +1,7 @@
 //! Interaction helpers for custom-painted controls, with accessibility labels so the UI is usable
 //! with screen readers and testable with egui_kittest.
 
-use egui::{Id, PointerButton, Rect, Response, Role, Sense, Ui, WidgetInfo};
+use egui::{Id, PointerButton, Rect, Response, Role, Sense, Ui, WidgetInfo, WidgetText};
 
 /// A clickable region announced as a button called `label`.
 pub fn button(ui: &Ui, id: Id, rect: Rect, label: &str) -> Response {
@@ -56,8 +56,20 @@ impl SliderResponse {
         if self.pressed {
             self.response.show_tooltip_text(text);
         } else {
-            self.response.on_hover_text(text);
+            hover_text(self.response, text);
         }
+    }
+}
+
+/// Shows `text` while the pointer rests on a widget.
+///
+/// Unlike [`Response::on_hover_text`], not once a dialog has opened over the widget: egui keeps
+/// a tooltip up for as long as the pointer is within the widget's bounds, covered or not.
+pub fn hover_text(response: Response, text: impl Into<WidgetText>) -> Response {
+    if response.hovered() {
+        response.on_hover_text(text)
+    } else {
+        response
     }
 }
 

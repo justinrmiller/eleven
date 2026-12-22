@@ -1,9 +1,10 @@
 //! Reading and writing playlist files: M3U / extended M3U and PLS.
 
 use std::fmt::Write as _;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::time::Duration;
 
+use crate::files::write_atomically;
 use crate::playlist::Location;
 
 /// One entry read from (or to be written to) a playlist file.
@@ -243,32 +244,14 @@ pub fn load(path: &Path) -> Result<Vec<PlaylistItem>, PlaylistIoError> {
     Ok(parse(format, &text, path.parent()))
 }
 
-/// Saves a playlist file, choosing the format by extension.
-///
-/// The file is replaced atomically: the playlist is written to a temporary file beside it,
-/// which is then renamed over it, so a crash or a full disk never leaves a truncated playlist.
-/// A symlink is followed (the file it points to is replaced, the link stays) and an existing
-/// file's permissions are kept.
+/// Saves a playlist file, choosing the format by extension. The file is replaced atomically (see
+/// [`write_atomically`]).
 ///
 /// # Errors
 /// Returns an error for unknown extensions or if the file cannot be written.
 pub fn save(path: &Path, items: &[PlaylistItem]) -> Result<(), PlaylistIoError> {
     let format = format_for(path)?;
-    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_owned());
-    // The process id keeps two running instances from writing the same temporary file.
-    let mut tmp = target.clone().into_os_string();
-    tmp.push(format!(".{}.tmp", std::process::id()));
-    let tmp = PathBuf::from(tmp);
-    let result = std::fs::write(&tmp, write(format, items)).and_then(|()| {
-        if let Ok(meta) = std::fs::metadata(&target) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, &target)
-    });
-    if result.is_err() {
-        let _ = std::fs::remove_file(&tmp);
-    }
-    Ok(result?)
+    Ok(write_atomically(path, &write(format, items))?)
 }
 
 #[cfg(test)]
@@ -462,13 +445,16 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn non_utf8_paths_are_saved_and_loaded() {
+    fn unusual_paths_are_saved_and_loaded() {
         use std::os::unix::ffi::OsStrExt;
         let dir = tempfile::tempdir().unwrap();
         let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/caf\xe9.mp3"));
         let items = vec![
             PlaylistItem::new(Location::File(odd)),
             PlaylistItem::new(file("/music/plain.mp3")),
+            // Valid text, but not on a line of its own.
+            PlaylistItem::new(file("/music/two\nlines.mp3")),
+            PlaylistItem::new(file("/music/trailing space.mp3 ")),
         ];
         for name in ["list.m3u", "list.pls"] {
             let path = dir.path().join(name);

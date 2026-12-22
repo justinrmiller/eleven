@@ -279,7 +279,7 @@ pub fn show(
     );
     look.lcd_text(&painter, l::time(section), &time);
     let time_resp = ui.interact(l::time(section), Id::unique("pl_time"), Sense::hover());
-    time_resp.on_hover_text("Selected / total playing time");
+    widgets::hover_text(time_resp, "Selected / total playing time");
     actions
 }
 
