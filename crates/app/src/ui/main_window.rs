@@ -1,10 +1,10 @@
 //! The main section: title bar, clock, visualiser, title display, sliders and transport.
 
 use egui::{
-    Id, PointerButton, Pos2, Rect, Response, Sense, SetOpenCommand, Stroke, Ui, ViewportCommand,
-    pos2, vec2,
+    Id, PointerButton, Pos2, Rect, RectAlign, Response, Sense, SetOpenCommand, Stroke, Ui,
+    ViewportCommand, pos2, vec2,
 };
-use eleven_core::format::{balance_tooltip, format_duration, kbps_text, khz_text, volume_tooltip};
+use eleven_core::format::{balance_tooltip, format_duration, kbps_text, khz_text};
 use eleven_core::{PlaybackState, VisMode};
 
 use super::UiState;
@@ -16,6 +16,11 @@ use crate::controller::Controller;
 
 /// Characters visible in the title display.
 pub const TITLE_CHARS: usize = 31;
+
+/// Width of the main menu.
+const MENU_WIDTH: f32 = 113.0;
+/// Width of its widest submenu (Visualization), with the gap between the two.
+const SUBMENU_WIDTH: f32 = 141.0;
 
 /// Makes a title bar draggable (moves the OS window) and returns its response.
 pub fn drag_area(ui: &Ui, id: Id, rect: Rect) -> Response {
@@ -45,10 +50,31 @@ fn context_menu(
 ) {
     let mut menu = egui::Popup::context_menu(background);
     // `rect_contains_pointer` is false where another popup or a dialog covers the section.
-    if ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(section) {
+    let clicked = background.secondary_clicked()
+        || ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(section);
+    let place = menu.get_id().with("place");
+    if clicked && let Some(pointer) = ui.ctx().pointer_interact_pos() {
+        let x = section.left() + menu_left(pointer.x - section.left());
+        ui.data_mut(|d| d.insert_temp(place, pos2(x, pointer.y)));
         menu = menu.open_memory(Some(SetOpenCommand::Bool(true)));
     }
+    if let Some(place) = ui.data(|d| d.get_temp(place)) {
+        menu = menu
+            .at_position(place)
+            .align_alternatives(&[RectAlign::TOP_START]);
+    }
     menu.show(|ui| main_menu(ui, ctl, actions));
+}
+
+/// Where the left edge of the main menu goes for a right-click at `x`: under the pointer, and
+/// with room for a submenu on one side. The window is too narrow for that just anywhere, and egui
+/// would open the submenu on top of the menu.
+fn menu_left(x: f32) -> f32 {
+    if x < SUBMENU_WIDTH {
+        x.min(layout::WIDTH - MENU_WIDTH - SUBMENU_WIDTH)
+    } else {
+        x.min(layout::WIDTH - MENU_WIDTH)
+    }
 }
 
 fn item(ui: &mut Ui, label: &str, action: Action, actions: &mut Vec<Action>) {
@@ -275,9 +301,7 @@ pub fn show(
     if let Some(value) = v.value {
         ctl.set_volume(value);
     }
-    let pressed = v.pressed;
-    v.value_tooltip(volume_tooltip(ctl.config().volume));
-    look.volume(&painter, l::volume(origin), ctl.config().volume, pressed);
+    look.volume(&painter, l::volume(origin), ctl.config().volume, v.pressed);
 
     let bal = ctl.config().balance;
     let b = widgets::slider(

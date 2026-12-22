@@ -1,7 +1,7 @@
 //! The equaliser section: on/off, presets, response graph, preamp and ten band sliders.
 
-use egui::{Id, Pos2, ScrollArea, TextWrapMode, Ui};
-use eleven_core::eq::{BAND_LABELS, BANDS, MAX_GAIN_DB};
+use egui::{Id, Popup, PopupCloseBehavior, Pos2, Response, ScrollArea, TextWrapMode, Ui};
+use eleven_core::eq::{BAND_LABELS, BANDS, EqPreset, MAX_GAIN_DB};
 
 use super::UiState;
 use super::actions::Action;
@@ -38,50 +38,68 @@ pub fn band_label(i: usize) -> String {
     format!("{} Hz", BAND_LABELS[i])
 }
 
-/// The presets popup.
-fn presets_menu(ui: &mut Ui, ctl: &mut Controller, st: &mut UiState) {
-    // The window is 275 points wide and there is no limit on saved presets or the length of
-    // names: scroll the lists and shorten long names to keep the whole menu in view.
-    ui.set_width(MENU_WIDTH);
-    ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+/// A titled list of presets. Returns the one that was clicked.
+fn preset_list<'a>(ui: &mut Ui, title: &str, presets: &'a [EqPreset]) -> Option<&'a EqPreset> {
+    // There is no limit on saved presets: scroll the list to keep the whole menu in view.
     let height = ui.ctx().content_rect().height();
-    ui.label("Load preset");
+    ui.label(title);
     ScrollArea::vertical()
         .max_height((height - MENU_REST).max(48.0))
         .show(ui, |ui| {
-            for preset in ctl.presets() {
+            let mut clicked = None;
+            for preset in presets {
                 if ui.button(&preset.name).clicked() {
-                    ctl.apply_preset(&preset);
-                    ui.close();
+                    clicked = Some(preset);
                 }
             }
-        });
+            clicked
+        })
+        .inner
+}
+
+/// The menus of the Presets button.
+fn presets_menus(button: &Response, ctl: &mut Controller, st: &mut UiState) {
+    // The entries close the menu themselves, so that a click on the scroll bar doesn't.
+    let menu = || Popup::menu(button).close_behavior(PopupCloseBehavior::CloseOnClickOutside);
+    let load = menu().get_id();
+    let delete = load.with("delete");
+    menu().show(|ui| presets_menu(ui, ctl, st, delete));
+    // Not a submenu: there is no room for one beside the menu, so it would cover it. This one
+    // takes its place, as only one menu can be open.
+    menu().id(delete).open_memory(None).show(|ui| {
+        limit_width(ui);
+        let user = ctl.config().eq_presets.clone();
+        if let Some(preset) = preset_list(ui, "Delete preset", &user) {
+            ctl.delete_preset(&preset.name);
+            ui.close();
+        }
+        ui.separator();
+        if ui.button("Back").clicked() {
+            Popup::open_id(ui.ctx(), load);
+        }
+    });
+}
+
+/// Shortens long names of presets, to keep the menu in the window (275 points wide).
+fn limit_width(ui: &mut Ui) {
+    ui.set_width(MENU_WIDTH);
+    ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+}
+
+/// The contents of the presets menu. `delete` is the menu to delete presets.
+fn presets_menu(ui: &mut Ui, ctl: &mut Controller, st: &mut UiState, delete: Id) {
+    limit_width(ui);
+    if let Some(preset) = preset_list(ui, "Load preset", &ctl.presets()) {
+        ctl.apply_preset(preset);
+        ui.close();
+    }
     ui.separator();
     if ui.button("Save preset...").clicked() {
         st.preset_name = Some(String::new());
         ui.close();
     }
-    let user: Vec<String> = ctl
-        .config()
-        .eq_presets
-        .iter()
-        .map(|p| p.name.clone())
-        .collect();
-    if !user.is_empty() {
-        ui.menu_button("Delete preset", |ui| {
-            ui.set_width(MENU_WIDTH);
-            ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
-            ScrollArea::vertical()
-                .max_height(height - 24.0)
-                .show(ui, |ui| {
-                    for name in user {
-                        if ui.button(&name).clicked() {
-                            ctl.delete_preset(&name);
-                            ui.close();
-                        }
-                    }
-                });
-        });
+    if !ctl.config().eq_presets.is_empty() && ui.button("Delete preset...").clicked() {
+        Popup::open_id(ui.ctx(), delete);
     }
     if let Some(name) = ctl.auto_preset_name()
         && ui
@@ -174,7 +192,7 @@ pub fn show(
         "PRESETS",
         widgets::pressed(&presets),
     );
-    egui::Popup::menu(&presets).show(|ui| presets_menu(ui, ctl, st));
+    presets_menus(&presets, ctl, st);
 
     // Preamp.
     let pre = ctl.config().equalizer.preamp_db;

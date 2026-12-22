@@ -82,7 +82,7 @@ and resets `InputState::pointer` right after sending `StartDrag`. Where the rele
 it has no effect. Test: `hovering_works_after_moving_the_window` in `crates/app/tests/ui.rs`.
 
 **How to tell whether a new release fixes it:** check whether #7959 is closed, then comment out
-the two calls, run the app, move the window by its title bar and hover over the volume slider
+the two calls, run the app, move the window by its title bar and hover over the balance slider
 without clicking. If the tooltip shows, remove the two calls, the test and this section. Keep
 `drag_started_by(PointerButton::Primary)`: that is a separate fix.
 

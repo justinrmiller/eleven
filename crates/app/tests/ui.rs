@@ -48,7 +48,12 @@ fn rig_with(config: Config, tracks: usize, chooser: FakeChooser, skins: Option<P
             |ui, app: &mut ElevenApp| {
                 // As eframe does: logic first, then the UI.
                 app.tick(ui.ctx());
-                app.show(ui);
+                // The app fills its window; kittest leaves a margin.
+                let window = ui.ctx().content_rect();
+                ui.scope_builder(egui::UiBuilder::new().max_rect(window), |ui| {
+                    ui.set_clip_rect(window);
+                    app.show(ui);
+                });
             },
             app,
         );
@@ -93,6 +98,30 @@ impl Rig {
             self.harness.step();
         }
         self.harness.run_steps(1);
+    }
+
+    /// The areas of the open menus.
+    fn menus(&self) -> Vec<egui::Rect> {
+        self.harness.ctx.memory(|m| {
+            let layers = m.areas().visible_layer_ids();
+            let menus = layers.iter().filter(|l| l.order == egui::Order::Foreground);
+            menus.filter_map(|l| m.area_rect(l.id)).collect()
+        })
+    }
+
+    /// The centre of an entry of an open menu. Other controls can have the same name.
+    fn entry(&self, label: &str) -> Pos2 {
+        let menus = self.menus();
+        let entries = self.harness.query_all_by_label(label);
+        entries
+            .map(|entry| entry.rect().center())
+            .find(|center| menus.iter().any(|m| m.contains(*center)))
+            .unwrap_or_else(|| panic!("no menu entry {label}"))
+    }
+
+    fn point_at_entry(&mut self, label: &str) {
+        self.point(self.entry(label));
+        self.harness.run_steps(4);
     }
 
     /// Moves the pointer.
@@ -958,16 +987,41 @@ fn hovering_works_after_moving_the_window() {
         .event(Event::PointerMoved(title + vec2(10.0, 0.0)));
     assert!(r.window_commands().contains(&StartDrag));
     // The window system moves the window and keeps the button release. Hovering still works,
+    let balance = r.at("Balance", 0.5, 0.5);
+    r.point(balance);
+    r.harness.run_steps(60);
+    assert!(r.exists("Balance: center"), "the tooltip shows");
+    // and so does the first drag.
     let volume = r.at("Volume", 0.6, 0.5);
     r.point(volume);
-    r.harness.run_steps(60);
-    assert!(r.exists("Volume: 8.8 / 11"), "the tooltip shows");
-    // and so does the first drag.
     r.button(volume, PointerButton::Primary, true);
     for x in [10.0, 20.0, 30.0, 40.0] {
         r.point(volume - vec2(x, 0.0));
     }
     assert!(r.app().controller.config().volume < 0.01);
+}
+
+#[test]
+fn the_volume_slider_has_no_tooltip() {
+    let tooltips = |r: &Rig| {
+        r.harness.ctx.memory(|m| {
+            let layers = m.areas().visible_layer_ids();
+            let tooltips = layers.iter().filter(|l| l.order == egui::Order::Tooltip);
+            tooltips.count()
+        })
+    };
+    // The balance slider shows that the test would see one.
+    for (label, count) in [("Volume", 0), ("Balance", 1)] {
+        let mut r = rig(0);
+        let pos = r.at(label, 0.4, 0.5);
+        r.point(pos);
+        r.harness.run_steps(60);
+        assert_eq!(tooltips(&r), count, "{label}, hovered");
+        r.button(pos, PointerButton::Primary, true);
+        r.point(pos + vec2(5.0, 0.0));
+        r.harness.run_steps(2);
+        assert_eq!(tooltips(&r), count, "{label}, dragged");
+    }
 }
 
 #[test]
@@ -1158,6 +1212,131 @@ fn dialogs_and_menus_fit_the_window() {
     r.click("Presets");
     fits(&mut r, "Save preset...");
     fits(&mut r, "Reset to flat");
+}
+
+/// Opens each submenu of the open main menu and checks that nothing is covered or cut off.
+fn check_submenus(r: &mut Rig, open: impl Fn(&mut Rig)) {
+    for name in ["Playback", "Options", "Visualization"] {
+        open(r);
+        r.harness.run_steps(2);
+        let menu = r.menus();
+        r.point_at_entry(name);
+        let menus = r.menus();
+        let window = r.harness.ctx.content_rect();
+        assert_eq!(menus.len(), 2, "{name}: {menu:?}");
+        assert!(!menus[0].intersects(menus[1]), "{name}: {menus:?}");
+        for m in &menus {
+            assert!(window.contains_rect(*m), "{name}: {menus:?}");
+        }
+        r.key(Key::Escape);
+        r.harness.run_steps(20);
+    }
+}
+
+#[test]
+fn submenus_open_beside_the_main_menu() {
+    // The window as it is with every section, and with the main one alone or shaded (it grows
+    // for menus).
+    let small = eleven_app::ui::OVERLAY_HEIGHT;
+    for (sections, shaded, height) in [
+        (true, false, 400.0),
+        (false, false, small),
+        (false, true, small),
+    ] {
+        let config = Config {
+            show_equalizer: sections,
+            show_playlist: sections,
+            shaded,
+            ..Config::default()
+        };
+        let mut r = rig_with(config, 0, FakeChooser::default(), None);
+        r.harness.set_size(vec2(275.0, height));
+        let ys: &[u8] = if shaded { &[7] } else { &[7, 60, 113] };
+        for x in (4_u8..=255).step_by(15) {
+            for y in ys {
+                let click = Pos2::new(x.into(), (*y).into());
+                check_submenus(&mut r, |r| {
+                    r.right_click(click);
+                    // It opens where the click was, give or take the space between the two
+                    // places where submenus fit.
+                    let menu = r.menus()[0];
+                    assert!(menu.distance_to_pos(click) < 10.0, "{click:?}: {menu:?}");
+                });
+            }
+        }
+        check_submenus(&mut r, |r| r.click("Menu"));
+        if !shaded {
+            check_submenus(&mut r, |r| r.click("Options (O)"));
+        }
+    }
+}
+
+#[test]
+fn submenus_can_be_reached_on_both_sides() {
+    let mut r = rig(0);
+    for x in [60.0, 200.0] {
+        let before = r.app().controller.config().repeat;
+        r.right_click(Pos2::new(x, 60.0));
+        r.point_at_entry("Options");
+        let from = r.harness.ctx.pointer_hover_pos().expect("a pointer");
+        let to = r.entry("Repeat");
+        // Diagonally, across the other entries of the menu.
+        for step in 1_u8..=10 {
+            r.point(from + (to - from) * (f32::from(step) / 10.0));
+        }
+        r.press_at(to);
+        assert_ne!(r.app().controller.config().repeat, before, "from {x}");
+        assert!(r.menus().is_empty());
+        r.harness.run_steps(20);
+    }
+}
+
+#[test]
+fn presets_are_deleted_from_the_presets_menu() {
+    let preset = |name: &str| eleven_core::eq::EqPreset {
+        name: name.to_owned(),
+        preamp_db: 0.0,
+        bands_db: [0.0; 10],
+    };
+    let config = Config {
+        eq_presets: vec![preset("Mine"), preset("Yours")],
+        ..Config::default()
+    };
+    let mut r = rig_with(config, 0, FakeChooser::default(), None);
+    r.click("Presets");
+    r.click("Delete preset...");
+    // The same menu, not another one on top of it.
+    assert_eq!(r.menus().len(), 1);
+    assert!(r.exists("Yours"));
+    assert!(!r.exists("Rock"), "built-in presets can't be deleted");
+    r.click("Back");
+    r.harness.run_steps(2);
+    assert!(r.exists("Rock"));
+    // Both open at their final size.
+    let menu = r.menus();
+    r.harness.run_steps(10);
+    assert_eq!(r.menus(), menu);
+    r.click("Delete preset...");
+    r.click("Mine");
+    let names = |r: &Rig| -> Vec<String> {
+        let presets = &r.app().controller.config().eq_presets;
+        presets.iter().map(|p| p.name.clone()).collect()
+    };
+    assert_eq!(names(&r), ["Yours"]);
+    r.harness.run_steps(2);
+    assert!(r.menus().is_empty());
+    // It opens with the presets to load again.
+    r.click("Presets");
+    assert!(r.exists("Rock"));
+    r.click("Yours");
+    assert_eq!(names(&r), ["Yours"]);
+    r.harness.run_steps(2);
+    assert!(r.menus().is_empty());
+    // A click on the button closes the menu too.
+    r.click("Presets");
+    r.click("Presets");
+    r.harness.run_steps(2);
+    assert!(r.menus().is_empty());
 }
 
 #[test]
