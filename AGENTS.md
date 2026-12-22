@@ -9,6 +9,9 @@ if it checks what users see, then delete the entry here. All states are as of 20
 When you add a workaround, add a row here, put "see `AGENTS.md`" in the comment at the code (so
 that `grep -rn AGENTS.md crates scripts` finds every one), and write a test that fails without it.
 
+Don't write issues or comments for symphonia: its `CONTRIBUTING.md` rules out AI for communications
+and asks to disclose any use of AI. Give the user the facts instead.
+
 | Library | Patch | Where | Upstream |
 | --- | --- | --- | --- |
 | eframe 0.38.1 | [Stale minimized flag on macOS](#macos-eframe-keeps-a-restored-window-minimized-eframe-0370-still-in-0381) | `ui/mod.rs`, `clear_stale_minimized` | Fix open: egui PR #9336 |
@@ -88,11 +91,11 @@ without clicking. If the tooltip shows, remove the two calls, the test and this 
 **Symptom without the workaround:** a tooltip that is showing when a dialog opens over its control
 stays on top of the dialog until the pointer leaves the control's area.
 
-**Cause:** `Response::on_hover_text` keeps an open tooltip for as long as the pointer is within the
-widget's rectangle. It does not ask whether something else covers the widget, although
-`Response::hovered` is already false.
+**Cause:** `Tooltip::should_show_tooltip` keeps an open tooltip for as long as the pointer is within
+the widget's rectangle. It does not ask whether something else covers the widget, although
+`Response::hovered` is already false. egui's main branch did the same on 2026-12-22 (74e4dac).
 
-**Upstream:** not reported; a search of egui's issues found nothing.
+**Upstream:** not reported; a search of egui's issues and pull requests found nothing.
 
 **Workaround:** `hover_text` in `crates/app/src/ui/widgets.rs` adds the tooltip only while the
 control is hovered. Test: `tooltips_go_when_a_dialog_opens_over_them` in `crates/app/tests/ui.rs`.
