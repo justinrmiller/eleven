@@ -1224,7 +1224,7 @@ checksum = "0e9c71c2167ca323c882b99918929403426e2373ea17242ff5653e0d5e1058be"
 
 [[package]]
 name = "eleven"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "crossbeam-channel",
  "directories",
@@ -1245,7 +1245,7 @@ dependencies = [
 
 [[package]]
 name = "eleven-audio"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "cpal",
  "crossbeam-channel",
@@ -1262,7 +1262,7 @@ dependencies = [
 
 [[package]]
 name = "eleven-core"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "fastrand",
  "proptest",
@@ -1275,7 +1275,7 @@ dependencies = [
 
 [[package]]
 name = "eleven-skin"
-version = "0.1.3"
+version = "0.1.4"
 dependencies = [
  "image",
  "tempfile",
