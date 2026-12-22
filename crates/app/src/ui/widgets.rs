@@ -64,7 +64,8 @@ impl SliderResponse {
 /// Shows `text` while the pointer rests on a widget.
 ///
 /// Unlike [`Response::on_hover_text`], not once a dialog has opened over the widget: egui keeps
-/// a tooltip up for as long as the pointer is within the widget's bounds, covered or not.
+/// a tooltip up for as long as the pointer is within the widget's bounds, covered or not. Remove
+/// once egui fixes this: see `AGENTS.md`.
 pub fn hover_text(response: Response, text: impl Into<WidgetText>) -> Response {
     if response.hovered() {
         response.on_hover_text(text)

@@ -59,7 +59,7 @@ pub fn read_tags(path: &Path) -> Option<TagInfo> {
 
 /// Reads one file's tags with `read`. A panic in a tag parser (lofty is not panic-free on
 /// malformed files) gives empty tags instead of ending the worker thread, which would lose
-/// this request and, once every worker had died, all later ones.
+/// this request and, once every worker had died, all later ones. See `AGENTS.md`.
 fn scan(read: fn(&Path) -> Option<TagInfo>, path: &Path) -> TagInfo {
     std::panic::catch_unwind(|| read(path))
         .unwrap_or_else(|_| {
