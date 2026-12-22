@@ -133,6 +133,9 @@ fn start_stream(device_name: Option<&str>, shared: Arc<Shared>) -> Result<Starte
         SampleFormat::F32 => build_f32(&device, config, renderer, on_error),
         SampleFormat::I16 => build::<i16>(&device, config, renderer, on_error),
         SampleFormat::U16 => build::<u16>(&device, config, renderer, on_error),
+        // 24-bit USB sound cards, when chosen by name.
+        SampleFormat::I24 => build::<cpal::I24>(&device, config, renderer, on_error),
+        SampleFormat::U24 => build::<cpal::U24>(&device, config, renderer, on_error),
         SampleFormat::I32 => build::<i32>(&device, config, renderer, on_error),
         SampleFormat::U32 => build::<u32>(&device, config, renderer, on_error),
         SampleFormat::F64 => build::<f64>(&device, config, renderer, on_error),
@@ -186,6 +189,12 @@ fn build_f32(
         .map_err(|e| AudioError::Device(e.to_string()))
 }
 
+/// Converts a sample for the device. Decoded audio can go beyond full scale, where the conversion
+/// to 24 bits wraps around: the loudest peaks would come out as pops. See `AGENTS.md`.
+fn to_device<T: FromSample<f32>>(sample: f32) -> T {
+    T::from_sample_(sample.clamp(-1.0, 1.0_f32.next_down()))
+}
+
 fn build<T>(
     device: &cpal::Device,
     config: StreamConfig,
@@ -206,11 +215,31 @@ where
                 }
                 renderer.render(&mut scratch, channels);
                 for (d, s) in data.iter_mut().zip(&scratch) {
-                    *d = T::from_sample(*s);
+                    *d = to_device(*s);
                 }
             },
             on_error,
             None,
         )
         .map_err(|e| AudioError::Device(e.to_string()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn peaks_beyond_full_scale_do_not_wrap_around() {
+        for (sample, top) in [(1.0f32, 8_388_607), (1.2, 8_388_607), (-1.2, -8_388_608)] {
+            assert_eq!(to_device::<cpal::I24>(sample).inner(), top, "{sample}");
+            assert_eq!(
+                to_device::<cpal::U24>(sample).inner(),
+                top + 8_388_608,
+                "{sample}"
+            );
+        }
+        assert_eq!(to_device::<i16>(1.2), i16::MAX);
+        assert_eq!(to_device::<i16>(-1.2), i16::MIN);
+        assert_eq!(to_device::<u8>(0.0), 128);
+    }
 }

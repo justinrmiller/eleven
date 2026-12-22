@@ -2,9 +2,13 @@
 //! OS media controls and file dialogs. Each has a real implementation and a fake for tests.
 
 use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
+use std::task::{Context, Poll, Wake, Waker};
 use std::time::Duration;
 
+use crossbeam_channel::{Receiver, TryRecvError};
 use eleven_audio::{Engine, MetadataScanner, OutputSpec, TagInfo};
 use eleven_core::{EntryId, EqSettings, Location, PlaybackState, PlayerEvent};
 
@@ -178,66 +182,172 @@ impl MediaControls for NoMediaControls {
     fn set_playback(&mut self, _: PlaybackState, _: Duration) {}
 }
 
-/// Native file dialogs.
+/// What a file dialog is opened for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FileRequest {
+    /// Audio and playlist files to add.
+    AddFiles,
+    /// A folder to add.
+    AddFolder,
+    /// Playlists (or audio files) to replace the playlist with.
+    LoadPlaylist,
+    /// Where to save the playlist.
+    SavePlaylist,
+    /// A `.wsz` skin.
+    LoadSkin,
+}
+
+/// Native file dialogs. They stay open for as long as the user likes, so asking must not wait
+/// for the answer: the player has to go on playing, and drawing, in the meantime.
 pub trait FileChooser {
-    /// Asks for audio and playlist files to add.
-    fn pick_files(&mut self, start: Option<&Path>) -> Option<Vec<PathBuf>>;
-    /// Asks for a folder to add.
-    fn pick_folder(&mut self, start: Option<&Path>) -> Option<PathBuf>;
-    /// Asks where to save a playlist.
-    fn save_playlist(&mut self, start: Option<&Path>) -> Option<PathBuf>;
-    /// Asks for a `.wsz` skin.
-    fn pick_skin(&mut self, start: Option<&Path>) -> Option<PathBuf>;
+    /// Opens a dialog in the folder `start`. Returns `false`, and opens nothing, while the
+    /// last one is still open.
+    fn open(&mut self, request: FileRequest, start: Option<&Path>) -> bool;
+    /// The answer to the open dialog once there is one: the chosen paths, none if cancelled.
+    fn poll(&mut self) -> Option<(FileRequest, Vec<PathBuf>)>;
 }
 
 /// [`FileChooser`] using the platform's native dialogs (via rfd).
-#[derive(Debug, Default)]
-pub struct NativeFileChooser;
+pub struct NativeFileChooser {
+    notify: eleven_audio::Notify,
+    open: Option<(FileRequest, Receiver<Vec<PathBuf>>)>,
+}
 
-fn dialog(start: Option<&Path>) -> rfd::FileDialog {
-    let d = rfd::FileDialog::new();
-    match start {
-        Some(dir) if dir.is_dir() => d.set_directory(dir),
-        _ => d,
+impl std::fmt::Debug for NativeFileChooser {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("NativeFileChooser")
+            .field("open", &self.open.as_ref().map(|(request, _)| request))
+            .finish_non_exhaustive()
+    }
+}
+
+impl NativeFileChooser {
+    /// `notify` is called (from another thread) when a dialog is answered.
+    #[must_use]
+    pub fn new(notify: eleven_audio::Notify) -> Self {
+        Self { notify, open: None }
+    }
+
+    /// Waits for `answer` on a thread of its own.
+    fn wait_for(&mut self, request: FileRequest, answer: Answer) {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        let notify = Arc::clone(&self.notify);
+        let waiter = std::thread::Builder::new()
+            .name("eleven-file-dialog".into())
+            .spawn(move || {
+                let _ = tx.send(block_on(answer));
+                notify();
+            });
+        match waiter {
+            Ok(_) => self.open = Some((request, rx)),
+            Err(e) => log::warn!("cannot wait for a file dialog: {e}"),
+        }
+    }
+}
+
+/// The answer to an open dialog.
+type Answer = Pin<Box<dyn Future<Output = Vec<PathBuf>> + Send>>;
+
+/// Opens the dialog for `request`.
+fn show_dialog(request: FileRequest, start: Option<&Path>) -> Answer {
+    let dialog = rfd::AsyncFileDialog::new();
+    let dialog = match start {
+        Some(dir) if dir.is_dir() => dialog.set_directory(dir),
+        _ => dialog,
+    };
+    let path = |f: rfd::FileHandle| f.path().to_owned();
+    let playlists: &[&str] = &["m3u", "m3u8", "pls"];
+    let audio = [eleven_core::AUDIO_EXTENSIONS, playlists].concat();
+    match request {
+        FileRequest::AddFiles => {
+            let files = dialog
+                .set_title("Add files")
+                .add_filter("Audio and playlists", &audio)
+                .add_filter("All files", &["*"])
+                .pick_files();
+            Box::pin(async move { files.await.into_iter().flatten().map(path).collect() })
+        }
+        FileRequest::AddFolder => {
+            let folder = dialog.set_title("Add folder").pick_folder();
+            Box::pin(async move { folder.await.into_iter().map(path).collect() })
+        }
+        FileRequest::LoadPlaylist => {
+            let files = dialog
+                .set_title("Load playlist")
+                .add_filter("Playlists", playlists)
+                .add_filter("Audio and playlists", &audio)
+                .add_filter("All files", &["*"])
+                .pick_files();
+            Box::pin(async move { files.await.into_iter().flatten().map(path).collect() })
+        }
+        FileRequest::SavePlaylist => {
+            let file = dialog
+                .set_title("Save playlist")
+                .set_file_name("playlist.m3u")
+                .add_filter("M3U playlist", &["m3u", "m3u8"])
+                .add_filter("PLS playlist", &["pls"])
+                .save_file();
+            Box::pin(async move { file.await.into_iter().map(path).collect() })
+        }
+        FileRequest::LoadSkin => {
+            let file = dialog
+                .set_title("Load skin")
+                .add_filter("Classic skins", &["wsz", "zip"])
+                .pick_file();
+            Box::pin(async move { file.await.into_iter().map(path).collect() })
+        }
+    }
+}
+
+/// Waits for `answer` on this thread.
+fn block_on(mut answer: Answer) -> Vec<PathBuf> {
+    struct Unpark(std::thread::Thread);
+    impl Wake for Unpark {
+        fn wake(self: Arc<Self>) {
+            self.0.unpark();
+        }
+    }
+    let waker = Waker::from(Arc::new(Unpark(std::thread::current())));
+    let mut cx = Context::from_waker(&waker);
+    loop {
+        match answer.as_mut().poll(&mut cx) {
+            Poll::Ready(paths) => return paths,
+            Poll::Pending => std::thread::park(),
+        }
     }
 }
 
 impl FileChooser for NativeFileChooser {
-    fn pick_files(&mut self, start: Option<&Path>) -> Option<Vec<PathBuf>> {
-        dialog(start)
-            .set_title("Add files")
-            .add_filter(
-                "Audio and playlists",
-                &[eleven_core::AUDIO_EXTENSIONS, &["m3u", "m3u8", "pls"]].concat(),
-            )
-            .add_filter("All files", &["*"])
-            .pick_files()
+    fn open(&mut self, request: FileRequest, start: Option<&Path>) -> bool {
+        if self.open.is_some() {
+            return false;
+        }
+        // macOS opens dialogs only from the main thread, which this is; waiting can be done
+        // anywhere.
+        self.wait_for(request, show_dialog(request, start));
+        true
     }
-    fn pick_folder(&mut self, start: Option<&Path>) -> Option<PathBuf> {
-        dialog(start).set_title("Add folder").pick_folder()
-    }
-    fn save_playlist(&mut self, start: Option<&Path>) -> Option<PathBuf> {
-        dialog(start)
-            .set_title("Save playlist")
-            .set_file_name("playlist.m3u")
-            .add_filter("M3U playlist", &["m3u", "m3u8"])
-            .add_filter("PLS playlist", &["pls"])
-            .save_file()
-    }
-    fn pick_skin(&mut self, start: Option<&Path>) -> Option<PathBuf> {
-        dialog(start)
-            .set_title("Load skin")
-            .add_filter("Classic skins", &["wsz", "zip"])
-            .pick_file()
+
+    fn poll(&mut self) -> Option<(FileRequest, Vec<PathBuf>)> {
+        let (request, answer) = self.open.as_ref()?;
+        let request = *request;
+        let paths = match answer.try_recv() {
+            Ok(paths) => paths,
+            Err(TryRecvError::Empty) => return None,
+            // The dialog crashed: treat it as cancelled, so that the next one can open.
+            Err(TryRecvError::Disconnected) => Vec::new(),
+        };
+        self.open = None;
+        Some((request, paths))
     }
 }
 
 /// Test doubles. Public so the UI tests in `tests/` can use them too.
 pub mod fake {
     use super::{
-        Arc, Backend, Duration, EntryId, EqSettings, FileChooser, Location, MediaCommand,
-        MediaControls, Mutex, Path, PathBuf, PlaybackState, PlayerEvent, PoisonError, TagInfo,
-        TagReader,
+        Arc, AtomicBool, Backend, Duration, EntryId, EqSettings, FileChooser, FileRequest,
+        Location, MediaCommand, MediaControls, Mutex, Ordering, Path, PathBuf, PlaybackState,
+        PlayerEvent, PoisonError, TagInfo, TagReader,
     };
 
     /// A recorded backend call.
@@ -451,6 +561,10 @@ pub mod fake {
         pub incoming: Vec<MediaCommand>,
         /// Last published title.
         pub title: Option<String>,
+        /// Last published artist.
+        pub artist: Option<String>,
+        /// Last published track length.
+        pub duration: Option<Duration>,
         /// Last published state.
         pub state: Option<PlaybackState>,
         /// Last published position.
@@ -474,11 +588,11 @@ pub mod fake {
                     .incoming,
             )
         }
-        fn set_metadata(&mut self, title: &str, _: Option<&str>, _: Option<Duration>) {
-            self.state
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .title = Some(title.to_owned());
+        fn set_metadata(&mut self, title: &str, artist: Option<&str>, duration: Option<Duration>) {
+            let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
+            s.title = Some(title.to_owned());
+            s.artist = artist.map(ToOwned::to_owned);
+            s.duration = duration;
         }
         fn set_playback(&mut self, state: PlaybackState, position: Duration) {
             let mut s = self.state.lock().unwrap_or_else(PoisonError::into_inner);
@@ -490,28 +604,43 @@ pub mod fake {
     /// A file chooser returning scripted answers.
     #[derive(Debug, Default, Clone)]
     pub struct FakeChooser {
-        /// Returned by `pick_files`.
+        /// Answer when asked for files or playlists.
         pub files: Option<Vec<PathBuf>>,
-        /// Returned by `pick_folder`.
+        /// Answer when asked for a folder.
         pub folder: Option<PathBuf>,
-        /// Returned by `save_playlist`.
+        /// Answer when asked where to save.
         pub save: Option<PathBuf>,
-        /// Returned by `pick_skin`.
+        /// Answer when asked for a skin.
         pub skin: Option<PathBuf>,
+        /// While `true`, the user has not answered yet.
+        pub thinking: Arc<AtomicBool>,
+        /// The open dialog.
+        pub open: Option<FileRequest>,
     }
 
     impl FileChooser for FakeChooser {
-        fn pick_files(&mut self, _: Option<&Path>) -> Option<Vec<PathBuf>> {
-            self.files.clone()
+        fn open(&mut self, request: FileRequest, _: Option<&Path>) -> bool {
+            if self.open.is_some() {
+                return false;
+            }
+            self.open = Some(request);
+            true
         }
-        fn pick_folder(&mut self, _: Option<&Path>) -> Option<PathBuf> {
-            self.folder.clone()
-        }
-        fn save_playlist(&mut self, _: Option<&Path>) -> Option<PathBuf> {
-            self.save.clone()
-        }
-        fn pick_skin(&mut self, _: Option<&Path>) -> Option<PathBuf> {
-            self.skin.clone()
+        fn poll(&mut self) -> Option<(FileRequest, Vec<PathBuf>)> {
+            if self.thinking.load(Ordering::Relaxed) {
+                return None;
+            }
+            let request = self.open.take()?;
+            let one = |path: &Option<PathBuf>| path.iter().cloned().collect();
+            let paths = match request {
+                FileRequest::AddFiles | FileRequest::LoadPlaylist => {
+                    self.files.clone().unwrap_or_default()
+                }
+                FileRequest::AddFolder => one(&self.folder),
+                FileRequest::SavePlaylist => one(&self.save),
+                FileRequest::LoadSkin => one(&self.skin),
+            };
+            Some((request, paths))
         }
     }
 }
@@ -571,6 +700,61 @@ mod tests {
         assert_eq!(b.position(), Duration::ZERO);
         assert!(!b.state().is_active() || b.state() == PlaybackState::Stopped);
         assert!(format!("{b:?}").contains("EngineBackend"));
+    }
+
+    /// An answer that takes 30 ms and then wakes whoever waits for it.
+    fn late_answer(paths: Vec<PathBuf>) -> Answer {
+        let mut asked: Option<Instant> = None;
+        Box::pin(std::future::poll_fn(move |cx| match asked {
+            Some(at) if at.elapsed() >= Duration::from_millis(30) => Poll::Ready(paths.clone()),
+            _ => {
+                asked = Some(Instant::now());
+                let waker = cx.waker().clone();
+                std::thread::spawn(move || {
+                    std::thread::sleep(Duration::from_millis(30));
+                    waker.wake();
+                });
+                Poll::Pending
+            }
+        }))
+    }
+
+    #[test]
+    fn a_file_dialog_is_waited_for_in_the_background() {
+        let (tx, answered) = crossbeam_channel::unbounded();
+        let mut chooser = NativeFileChooser::new(Arc::new(move || {
+            let _ = tx.send(());
+        }));
+        assert_eq!(chooser.poll(), None, "no dialog is open");
+        for paths in [vec![PathBuf::from("/music/a.mp3")], Vec::new()] {
+            let asked = Instant::now();
+            chooser.wait_for(FileRequest::AddFiles, late_answer(paths.clone()));
+            assert_eq!(chooser.poll(), None);
+            assert!(asked.elapsed() < Duration::from_millis(30), "did not wait");
+            assert!(format!("{chooser:?}").contains("AddFiles"));
+            assert!(
+                !chooser.open(FileRequest::LoadSkin, None),
+                "one dialog at a time"
+            );
+            answered.recv_timeout(Duration::from_secs(10)).unwrap();
+            assert_eq!(chooser.poll(), Some((FileRequest::AddFiles, paths)));
+            assert_eq!(chooser.poll(), None);
+        }
+        // A dialog that crashes counts as cancelled.
+        chooser.wait_for(
+            FileRequest::AddFolder,
+            Box::pin(async { panic!("dialog crashed") }),
+        );
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let answer = loop {
+            match chooser.poll() {
+                None if Instant::now() < deadline => {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                answer => break answer,
+            }
+        };
+        assert_eq!(answer, Some((FileRequest::AddFolder, Vec::new())));
     }
 
     #[test]

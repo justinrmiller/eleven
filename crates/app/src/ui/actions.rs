@@ -63,7 +63,7 @@ pub enum Action {
     LoadPlaylist,
     /// Save the playlist to a file.
     SavePlaylist,
-    /// Show file info for the first selected entry.
+    /// Show file info for the first selected entry, or else the one in the title display.
     FileInfo,
     /// Show the about box.
     About,
@@ -80,7 +80,8 @@ pub enum Action {
 /// `command` is Ctrl on Linux and Cmd on macOS (egui's `Modifiers::command`).
 #[must_use]
 pub fn shortcut(key: Key, m: Modifiers) -> Option<Action> {
-    let plain = !m.command && !m.alt && !m.shift;
+    // No modifier at all. `ctrl` matters on macOS, where Control is not `command`.
+    let plain = !m.command && !m.ctrl && !m.alt && !m.shift;
     let cmd = m.command && !m.alt;
     // Alt alone (Option on macOS): not Ctrl+Option, not Alt+Shift.
     let alt = m.alt && !m.command && !m.ctrl && !m.shift;
@@ -209,6 +210,12 @@ mod tests {
         assert_eq!(shortcut(Key::D, cmd()), Some(Action::ToggleDoubleSize));
         assert_eq!(shortcut(Key::Q, cmd()), Some(Action::Quit));
         assert_eq!(shortcut(Key::X, Modifiers::SHIFT), None);
+        let mac_control = Modifiers {
+            ctrl: true,
+            ..Modifiers::NONE
+        };
+        assert_eq!(shortcut(Key::X, mac_control), None, "Control+X on macOS");
+        assert_eq!(shortcut(Key::ArrowLeft, mac_control), None);
     }
 
     #[test]

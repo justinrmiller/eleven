@@ -3,8 +3,10 @@
 
 use std::path::{MAIN_SEPARATOR, Path};
 
-use egui::{Context, Id, Key, Modal, ScrollArea, TextEdit, Window};
-use egui::{Ui, ViewportBuilder, ViewportClass, ViewportId};
+use egui::{
+    Align2, Color32, Context, Id, Key, Modal, RichText, ScrollArea, TextEdit, TextWrapMode, Window,
+};
+use egui::{Ui, ViewportBuilder, ViewportClass, ViewportId, vec2};
 use eleven_core::format::{format_optional_duration, playlist_time_text};
 
 use super::UiState;
@@ -23,6 +25,15 @@ pub struct JumpDialog {
 /// Maximum results listed by the jump dialog.
 const MAX_RESULTS: usize = 200;
 
+/// `keys` from [`SHORTCUTS`] with the names on this platform's keyboard.
+fn platform_keys(keys: &str, mac: bool) -> String {
+    if mac {
+        keys.replace("Ctrl", "Cmd").replace("Alt", "Option")
+    } else {
+        keys.to_owned()
+    }
+}
+
 /// Shows every open dialog. Returns actions for the app to perform.
 pub fn show(ctx: &Context, ctl: &mut Controller, st: &mut UiState) -> Vec<Action> {
     let mut actions = Vec::new();
@@ -40,7 +51,7 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
     let Some(dialog) = st.jump.as_mut() else {
         return;
     };
-    let results = ctl.playlist().search(&dialog.query);
+    let mut results = ctl.playlist().search(&dialog.query);
     let (up, down, enter) = ctx.input(|i| {
         (
             i.key_pressed(Key::ArrowUp),
@@ -57,8 +68,10 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
         dialog.selected = dialog.selected.saturating_sub(1);
     }
     dialog.selected = dialog.selected.min(last);
+    // Bring the highlight into view when it moves, and otherwise leave the wheel alone.
+    let mut reveal = up || down;
     let mut chosen = None;
-    let modal = Modal::new(Id::unique("jump_dialog")).show(ctx, |ui| {
+    let modal = modal("jump_dialog").show(ctx, |ui| {
         ui.set_width(240.0);
         ui.heading("Jump to file");
         let edit = ui.add(
@@ -68,7 +81,10 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
         );
         edit.request_focus();
         if edit.changed() {
+            // Search again right away: Enter may come in the same frame as the last letter.
+            results = ctl.playlist().search(&dialog.query);
             dialog.selected = 0;
+            reveal = true;
         }
         ScrollArea::vertical().max_height(180.0).show(ui, |ui| {
             for (n, &index) in results.iter().take(MAX_RESULTS).enumerate() {
@@ -77,7 +93,7 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
                 };
                 let label = format!("{}. {}", index + 1, entry.display_title());
                 let r = ui.selectable_label(n == dialog.selected, label);
-                if n == dialog.selected {
+                if reveal && n == dialog.selected {
                     r.scroll_to_me(None);
                 }
                 if r.clicked() {
@@ -123,7 +139,7 @@ fn location(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
     // Read Enter before the text field: it surrenders focus on Enter, and requesting focus
     // again below would hide that from `lost_focus`.
     let mut done = ctx.input(|i| i.key_pressed(Key::Enter)).then_some(true);
-    let modal = Modal::new(Id::unique("location_dialog")).show(ctx, |ui| {
+    let modal = modal("location_dialog").show(ctx, |ui| {
         ui.set_width(240.0);
         ui.heading("Open location");
         ui.label("Stream URL (http/https) or file path:");
@@ -160,7 +176,7 @@ fn preset_name(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
         return;
     };
     let mut done = ctx.input(|i| i.key_pressed(Key::Enter)).then_some(true);
-    let modal = Modal::new(Id::unique("preset_dialog")).show(ctx, |ui| {
+    let modal = modal("preset_dialog").show(ctx, |ui| {
         ui.set_width(220.0);
         ui.heading("Save preset");
         let edit = ui.add(
@@ -212,6 +228,10 @@ fn preferences(ctx: &Context, ctl: &mut Controller, st: &mut UiState, actions: &
                 )
                 .width(220.0)
                 .show_ui(ui, |ui| {
+                    // ALSA device names can be wider than the window, and often differ only at
+                    // the end: wrap them.
+                    ui.set_max_width(220.0);
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
                     ui.selectable_value(&mut choice, None, "System default");
                     for d in devices {
                         ui.selectable_value(&mut choice, Some(d.clone()), d);
@@ -249,6 +269,39 @@ pub fn modal_open(st: &UiState) -> bool {
     st.jump.is_some() || st.location.is_some() || st.preset_name.is_some()
 }
 
+/// Window height that the open dialogs need, 0 if there are none.
+#[must_use]
+pub fn height(st: &UiState) -> f32 {
+    [
+        (st.jump.is_some(), 320.0),
+        (st.location.is_some(), 136.0),
+        (st.preset_name.is_some(), 118.0),
+        (st.show_prefs, 290.0),
+        (st.info.is_some(), 360.0),
+        (st.show_about, 360.0),
+    ]
+    .into_iter()
+    .filter_map(|(open, height)| open.then_some(height))
+    .fold(0.0, f32::max)
+}
+
+/// A modal dialog, just below the title bar: in the middle of the window it would be far from a
+/// shaded player. Without egui's backdrop, which would also darken what is see-through: the app
+/// darkens the player itself.
+fn modal(id: &str) -> Modal {
+    let id = Id::unique(id);
+    let area = Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0.0, 20.0));
+    Modal::new(id)
+        .area(area)
+        .backdrop_color(Color32::TRANSPARENT)
+}
+
+/// Identifies the skin browser's window.
+#[must_use]
+pub fn skins_viewport() -> ViewportId {
+    ViewportId::from_hash_of("eleven-skins")
+}
+
 /// The skin browser, in its own window next to the player: the built-in look, the skins
 /// folder's `.wsz` files and any skin loaded from elsewhere. Choosing a skin applies it at once
 /// and the browser stays open, so skins can be compared on the player beside it.
@@ -261,25 +314,27 @@ fn skins(ctx: &Context, ctl: &Controller, st: &mut UiState, actions: &mut Vec<Ac
     }
     let mut builder = ViewportBuilder::default()
         .with_title("Skins")
+        // Unlike the player.
+        .with_transparent(false)
         .with_inner_size([250.0, 300.0])
         .with_min_inner_size([200.0, 170.0]);
     if let Some(pos) = st.skins_window_pos {
         builder = builder.with_position(pos);
     }
-    let close = ctx.show_viewport_immediate(
-        ViewportId::from_hash_of("eleven-skins"),
-        builder,
-        |ui, class| {
-            let mut close = false;
-            if class == ViewportClass::EmbeddedWindow {
-                skins_content(ui, ctl, st, actions, &mut close);
-            } else {
-                egui::Frame::central_panel(ui.style())
-                    .show(ui, |ui| skins_content(ui, ctl, st, actions, &mut close));
-            }
-            close || ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
-        },
-    );
+    let close = ctx.show_viewport_immediate(skins_viewport(), builder, |ui, class| {
+        let mut close = false;
+        if class == ViewportClass::EmbeddedWindow {
+            skins_content(ui, ctl, st, actions, &mut close);
+        } else {
+            // All of it: the player's window is see-through where nothing is drawn, and this one
+            // would be too.
+            let fill = ui.visuals().panel_fill;
+            ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+            egui::Frame::central_panel(ui.style())
+                .show(ui, |ui| skins_content(ui, ctl, st, actions, &mut close));
+        }
+        close || ui.input(|i| i.viewport().close_requested() || i.key_pressed(Key::Escape))
+    });
     if close {
         st.show_skins = false;
     }
@@ -317,7 +372,7 @@ fn skins_content(
             }
         });
     if let Some(err) = &st.skin_error {
-        ui.colored_label(egui::Color32::LIGHT_RED, err);
+        ui.colored_label(Color32::LIGHT_RED, err);
     }
     if let Some(hint) = &st.skins_hint {
         ui.weak(hint);
@@ -345,11 +400,7 @@ fn file_info(ctx: &Context, ctl: &Controller, st: &mut UiState) {
     let Some(id) = st.info else {
         return;
     };
-    let Some((index, entry)) = ctl
-        .playlist()
-        .index_of(id)
-        .and_then(|i| ctl.playlist().get(i).map(|e| (i, e)))
-    else {
+    let Some(entry) = ctl.entry(id) else {
         // The entry was removed.
         st.info = None;
         return;
@@ -363,6 +414,8 @@ fn file_info(ctx: &Context, ctl: &Controller, st: &mut UiState) {
             egui::Grid::new("info_grid")
                 .num_columns(2)
                 .striped(true)
+                // Wrap long paths and titles instead of running out of the window.
+                .max_col_width(175.0)
                 .show(ui, |ui| {
                     ui.label("Location");
                     ui.label(entry.location.as_playlist_string());
@@ -376,7 +429,7 @@ fn file_info(ctx: &Context, ctl: &Controller, st: &mut UiState) {
                     ui.label("Length");
                     ui.label(format_optional_duration(entry.duration));
                     ui.end_row();
-                    if ctl.playlist().current_index() == Some(index)
+                    if ctl.playing_entry().is_some_and(|e| e.id() == id)
                         && let Some(info) = ctl.track_info()
                     {
                         ui.label("Codec");
@@ -417,13 +470,18 @@ fn about(ctx: &Context, st: &mut UiState) {
             ui.label("These go to eleven.");
             ui.separator();
             ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                egui::Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
-                    for (keys, what) in SHORTCUTS {
-                        ui.monospace(*keys);
-                        ui.label(*what);
-                        ui.end_row();
-                    }
-                });
+                // Narrow enough that both columns and the scrollbar fit in the window.
+                egui::Grid::new("shortcuts")
+                    .num_columns(2)
+                    .max_col_width(130.0)
+                    .show(ui, |ui| {
+                        let mac = ui.ctx().os().is_mac();
+                        for (keys, what) in SHORTCUTS {
+                            ui.label(RichText::new(platform_keys(keys, mac)).monospace().small());
+                            ui.label(*what);
+                            ui.end_row();
+                        }
+                    });
             });
         });
     st.show_about = open;
@@ -441,6 +499,13 @@ pub fn playlist_footer(ctl: &Controller) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_name_the_platforms_keys() {
+        assert_eq!(platform_keys("Ctrl+O / Ctrl+S", false), "Ctrl+O / Ctrl+S");
+        assert_eq!(platform_keys("Ctrl+O / Ctrl+S", true), "Cmd+O / Cmd+S");
+        assert_eq!(platform_keys("Alt+S", true), "Option+S");
+    }
 
     #[test]
     fn paths_under_home_use_a_tilde() {

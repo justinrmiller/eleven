@@ -3,7 +3,6 @@
 //! Usage: `eleven [FILE | FOLDER | PLAYLIST | URL]...` — arguments are added to the playlist and
 //! the first one starts playing.
 
-use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
@@ -13,22 +12,6 @@ use eleven_app::ui::layout::{Frame, Sections};
 use eleven_app::{Controller, ElevenApp, Persistence};
 use eleven_audio::{MetadataScanner, Notify};
 use eleven_core::Config;
-
-/// Adds command-line arguments to the playlist and plays the first one.
-fn enqueue_args(controller: &mut Controller, args: &[String]) {
-    let before = controller.playlist().len();
-    for arg in args {
-        let lower = arg.to_ascii_lowercase();
-        if lower.starts_with("http://") || lower.starts_with("https://") {
-            controller.add_location(arg);
-        } else {
-            controller.add_paths(&[PathBuf::from(arg)]);
-        }
-    }
-    if controller.playlist().len() > before {
-        controller.play_index(before);
-    }
-}
 
 fn main() -> eframe::Result {
     env_logger::Builder::from_env(env_logger::Env::default().default_filter_or("warn")).init();
@@ -81,14 +64,17 @@ fn main() -> eframe::Result {
     if let Some(warning) = warning {
         controller.show_message(&warning);
     }
-    let args: Vec<String> = std::env::args().skip(1).collect();
-    enqueue_args(&mut controller, &args);
+    // Not `env::args()`, which panics on a file name that is not valid UTF-8.
+    let args: Vec<_> = std::env::args_os().skip(1).collect();
+    controller.open_args(&args);
 
     let mut viewport = egui::ViewportBuilder::default()
         .with_title("eleven")
         .with_app_id("eleven")
         .with_inner_size(size)
         .with_resizable(false)
+        // The window grows to hold menus and dialogs. Only those are to be seen, not the window.
+        .with_transparent(true)
         .with_decorations(decorations);
     match eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icon-256.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
@@ -104,10 +90,10 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            eleven_app::ui::configure(&cc.egui_ctx);
             Ok(Box::new(ElevenApp::new(
                 controller,
-                Box::new(NativeFileChooser),
+                Box::new(NativeFileChooser::new(notify)),
                 skins_dir,
             )))
         }),

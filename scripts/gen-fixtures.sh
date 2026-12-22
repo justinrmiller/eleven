@@ -17,6 +17,9 @@ ffmpeg "${pre[@]}" "${stereo[@]}" -c:a flac -flags:a +bitexact tone.flac
 ffmpeg "${pre[@]}" "${stereo[@]}" -c:a libmp3lame -b:a 128k -flags:a +bitexact tone.mp3
 ffmpeg "${pre[@]}" "${stereo[@]}" -c:a libvorbis -q:a 2 -flags:a +bitexact tone.ogg
 ffmpeg "${pre[@]}" "${stereo[@]}" -c:a aac -b:a 96k -flags:a +bitexact tone.m4a
+# Short clusters, for several cue points: symphonia mistakes them when seeking (see AGENTS.md).
+ffmpeg "${pre[@]}" "${stereo[@]}" -c:a libvorbis -q:a 2 -flags:a +bitexact \
+    -cluster_time_limit 200 tone.webm
 # A chained Ogg stream (as sent by Ogg radio stations): the 44.1 kHz clip followed by a
 # 22.05 kHz one with its own serial number, to test sample-rate changes mid-stream.
 ffmpeg "${pre[@]}" -f lavfi -i "sine=frequency=1000:sample_rate=22050:duration=1" \

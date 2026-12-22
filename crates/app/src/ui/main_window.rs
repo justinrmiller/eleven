@@ -1,7 +1,10 @@
 //! The main section: title bar, clock, visualiser, title display, sliders and transport.
 
-use egui::{Id, Pos2, Rect, Sense, Stroke, Ui, ViewportCommand, pos2, vec2};
-use eleven_core::format::{balance_tooltip, format_duration, kbps_text, khz_text, volume_tooltip};
+use egui::{
+    Context, Id, PointerButton, Popup, Pos2, Rect, RectAlign, Response, Sense, SetOpenCommand,
+    Stroke, Ui, ViewportCommand, pos2, vec2,
+};
+use eleven_core::format::{balance_tooltip, format_duration, kbps_text, khz_text};
 use eleven_core::{PlaybackState, VisMode};
 
 use super::UiState;
@@ -14,13 +17,104 @@ use crate::controller::Controller;
 /// Characters visible in the title display.
 pub const TITLE_CHARS: usize = 31;
 
+/// Width of the main menu.
+const MENU_WIDTH: f32 = 113.0;
+/// Its height. The other menus are shorter, or scroll.
+const MENU_HEIGHT: f32 = 270.0;
+/// Width of its widest submenu (Visualization), with the gap between the two.
+const SUBMENU_WIDTH: f32 = 141.0;
+
 /// Makes a title bar draggable (moves the OS window) and returns its response.
-pub fn drag_area(ui: &Ui, id: Id, rect: Rect) -> egui::Response {
+pub fn drag_area(ui: &Ui, id: Id, rect: Rect) -> Response {
     let response = ui.interact(rect, id, Sense::click_and_drag());
-    if response.drag_started() {
-        ui.ctx().send_viewport_cmd(ViewportCommand::StartDrag);
+    // Only the left button: window systems move the window until *that* button is released, so
+    // after a drag with another one the window would stay stuck to the pointer.
+    if response.drag_started_by(PointerButton::Primary) {
+        let ctx = ui.ctx();
+        ctx.send_viewport_cmd(ViewportCommand::StartDrag);
+        // The window system has the pointer now and usually keeps the button release to itself.
+        // Forget the press, or egui thinks the button is still held and nothing reacts to
+        // hovering until the next click. Remove once egui does this: see `AGENTS.md`.
+        ctx.stop_dragging();
+        ctx.input_mut(|i| i.pointer = egui::PointerState::default());
     }
     response
+}
+
+/// The main menu on a right-click (or long touch) anywhere in `section`, whichever control is
+/// under the pointer. `background` is the widget behind those controls.
+fn context_menu(
+    ui: &Ui,
+    background: &Response,
+    section: Rect,
+    ctl: &mut Controller,
+    actions: &mut Vec<Action>,
+) {
+    let mut menu = Popup::context_menu(background);
+    // `rect_contains_pointer` is false where another popup or a dialog covers the section.
+    let clicked = background.secondary_clicked()
+        || ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(section);
+    let place = menu_place();
+    if clicked && let Some(pointer) = ui.ctx().pointer_interact_pos() {
+        let x = section.left() + menu_left(pointer.x - section.left());
+        ui.data_mut(|d| d.insert_temp(place, pos2(x, pointer.y)));
+        menu = menu.open_memory(Some(SetOpenCommand::Bool(true)));
+    }
+    if let Some(place) = ui.data(|d| d.get_temp(place)) {
+        menu = menu
+            .at_position(place)
+            .align_alternatives(&[RectAlign::TOP_START]);
+    }
+    if menu.show(|ui| main_menu(ui, ctl, actions)).is_none() {
+        ui.data_mut(|d| d.remove::<Pos2>(place));
+    }
+}
+
+/// Where the top left of the main menu is while it is open after a right-click.
+fn menu_place() -> Id {
+    Id::unique("menu_place")
+}
+
+/// Window height that an open menu needs, for a player of height `player`.
+pub fn menu_bottom(ctx: &Context, player: f32, framed: bool) -> f32 {
+    if !Popup::is_any_open(ctx) {
+        return 0.0;
+    }
+    // From the click down, so that the pointer isn't on an entry already, or below the button
+    // that opened it.
+    let from_click = ctx
+        .data(|d| d.get_temp::<Pos2>(menu_place()))
+        .map(|place| place.y + MENU_HEIGHT);
+    if player < MENU_HEIGHT {
+        return from_click.unwrap_or(l::clutter_buttons(Pos2::ZERO)[0].bottom() + MENU_HEIGHT);
+    }
+    // A player with room for the menu grows only where that can't be seen, and not past the end
+    // of the screen: there, the menu moves up instead.
+    from_click
+        .filter(|&bottom| !framed && fits_the_screen(ctx, bottom))
+        .unwrap_or(0.0)
+}
+
+/// Whether a window of this height is known to end above the bottom of the screen.
+fn fits_the_screen(ctx: &Context, height: f32) -> bool {
+    ctx.input(|i| {
+        let window = i.viewport();
+        window
+            .outer_rect
+            .zip(window.monitor_size)
+            .is_some_and(|(rect, screen)| rect.top() + height <= screen.y)
+    })
+}
+
+/// Where the left edge of the main menu goes for a right-click at `x`: under the pointer, and
+/// with room for a submenu on one side. The window is too narrow for that just anywhere, and egui
+/// would open the submenu on top of the menu.
+fn menu_left(x: f32) -> f32 {
+    if x < SUBMENU_WIDTH {
+        x.min(layout::WIDTH - MENU_WIDTH - SUBMENU_WIDTH)
+    } else {
+        x.min(layout::WIDTH - MENU_WIDTH)
+    }
 }
 
 fn item(ui: &mut Ui, label: &str, action: Action, actions: &mut Vec<Action>) {
@@ -131,9 +225,9 @@ pub fn show(
     let painter = ui.painter().clone();
     let section = Rect::from_min_size(origin, vec2(layout::WIDTH, layout::MAIN_HEIGHT));
 
-    // Background (lowest layer) carries the right-click menu.
+    // Background (behind every control) carries the right-click menu.
     let bg = ui.interact(section, Id::unique("main_bg"), Sense::click());
-    egui::Popup::context_menu(&bg).show(|ui| main_menu(ui, ctl, &mut actions));
+    context_menu(ui, &bg, section, ctl, &mut actions);
     look.main_background(&painter, origin);
 
     // Title bar.
@@ -150,7 +244,8 @@ pub fn show(
         ctl.toggle_time_mode();
     }
     let clock_text = format_duration(ctl.position());
-    clock_resp.on_hover_text(format!("{clock_text} (click: elapsed/remaining)"));
+    let hint = format!("{clock_text} (click: elapsed/remaining)");
+    widgets::hover_text(clock_resp, hint);
     let state = ctl.state();
     // While paused the digits blink, as in XMMS.
     let blank = state == PlaybackState::Paused && (st.blink % 1.0) > 0.5;
@@ -179,11 +274,11 @@ pub fn show(
         .enumerate()
     {
         let r = widgets::button(ui, Id::unique(which.label()), rect, which.label());
-        lit[i] |= r.is_pointer_button_down_on();
+        lit[i] |= widgets::pressed(&r);
         clutter.push(r);
     }
     look.clutterbar(&painter, origin, lit);
-    egui::Popup::menu(&clutter[0]).show(|ui| main_menu(ui, ctl, &mut actions));
+    Popup::menu(&clutter[0]).show(|ui| main_menu(ui, ctl, &mut actions));
     for (r, action) in clutter.iter().skip(1).zip([
         Action::ToggleAlwaysOnTop,
         Action::FileInfo,
@@ -197,10 +292,8 @@ pub fn show(
 
     // Visualiser (click cycles mode).
     let vis_rect = l::vis(origin);
-    if widgets::button(ui, Id::unique("vis"), vis_rect, "Visualizer")
-        .on_hover_text("Click to change visualization")
-        .clicked()
-    {
+    let vis = widgets::button(ui, Id::unique("vis"), vis_rect, "Visualizer");
+    if widgets::hover_text(vis, "Click to change visualization").clicked() {
         ctl.cycle_vis_mode();
     }
     draw_vis(&painter, vis_rect, ctl, look);
@@ -212,7 +305,8 @@ pub fn show(
     let full_title = ctl.title_text();
     title_resp.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, true, &full_title));
     if title_resp.double_clicked() {
-        actions.push(Action::FileInfo);
+        // The track in the display, whatever is selected in the playlist.
+        st.info = ctl.displayed_id();
     }
     let info = ctl.track_info().cloned();
     look.lcd_text(
@@ -241,15 +335,13 @@ pub fn show(
         "Volume",
         Axis::Horizontal,
         14.0,
+        vol,
         f64::from(vol),
     );
     if let Some(value) = v.value {
         ctl.set_volume(value);
     }
-    let pressed = v.response.is_pointer_button_down_on();
-    v.response
-        .on_hover_text(volume_tooltip(ctl.config().volume));
-    look.volume(&painter, l::volume(origin), ctl.config().volume, pressed);
+    look.volume(&painter, l::volume(origin), ctl.config().volume, v.pressed);
 
     let bal = ctl.config().balance;
     let b = widgets::slider(
@@ -259,14 +351,14 @@ pub fn show(
         "Balance",
         Axis::Horizontal,
         14.0,
+        f32::midpoint(bal, 1.0),
         f64::from(bal),
     );
     if let Some(value) = b.value {
         ctl.set_balance(value * 2.0 - 1.0);
     }
-    let pressed = b.response.is_pointer_button_down_on();
-    b.response
-        .on_hover_text(balance_tooltip(ctl.config().balance));
+    let pressed = b.pressed;
+    b.value_tooltip(balance_tooltip(ctl.config().balance));
     look.balance(&painter, l::balance(origin), ctl.config().balance, pressed);
 
     // EQ / PL toggles.
@@ -288,7 +380,7 @@ pub fn show(
         ),
     ] {
         let r = widgets::toggle(ui, Id::unique(label), rect, label, on);
-        look.toggle(&painter, rect, which, on, r.is_pointer_button_down_on());
+        look.toggle(&painter, rect, which, on, widgets::pressed(&r));
         if r.clicked() {
             actions.push(action);
         }
@@ -305,24 +397,17 @@ pub fn show(
         "Seek",
         Axis::Horizontal,
         29.0,
+        progress.unwrap_or(0.0),
         f64::from(progress.unwrap_or(0.0)),
     );
-    if seekable {
-        if let Some(value) = s.value {
-            st.seek_drag = Some(value);
-        }
-        if s.released
-            && let Some(f) = st.seek_drag.take()
-        {
-            ctl.seek_fraction(f);
-        }
-    } else {
-        st.seek_drag = None;
+    // Follows the pointer while the bar is held; seeks on release.
+    st.seek_drag = s.value.filter(|_| seekable && !s.released);
+    if let Some(f) = s.value.filter(|_| seekable && s.released) {
+        ctl.seek_fraction(f);
     }
     let shown = st.seek_drag.or(progress).filter(|_| seekable);
     if let (Some(f), Some(d)) = (st.seek_drag, ctl.duration()) {
-        s.response
-            .on_hover_text(format!("Seek to {}", format_duration(d.mul_f32(f))));
+        s.value_tooltip(format!("Seek to {}", format_duration(d.mul_f32(f))));
     }
     look.posbar(&painter, pos_rect, shown, st.seek_drag.is_some());
 
@@ -336,7 +421,7 @@ pub fn show(
     ];
     for (rect, (glyph, label, action)) in l::transport(origin).into_iter().zip(glyphs) {
         let r = widgets::button(ui, Id::unique(label), rect, label);
-        look.transport(&painter, rect, glyph, r.is_pointer_button_down_on());
+        look.transport(&painter, rect, glyph, widgets::pressed(&r));
         if r.clicked() {
             actions.push(action);
         }
@@ -346,9 +431,9 @@ pub fn show(
         &painter,
         l::eject(origin),
         Glyph::Eject,
-        eject.is_pointer_button_down_on(),
+        widgets::pressed(&eject),
     );
-    if eject.on_hover_text("Add files (L)").clicked() {
+    if widgets::hover_text(eject, "Add files (L)").clicked() {
         actions.push(Action::AddFiles);
     }
 
@@ -370,7 +455,7 @@ pub fn show(
         ),
     ] {
         let r = widgets::toggle(ui, Id::unique(label), rect, label, on);
-        look.toggle(&painter, rect, which, on, r.is_pointer_button_down_on());
+        look.toggle(&painter, rect, which, on, widgets::pressed(&r));
         if r.clicked() {
             actions.push(action);
         }
@@ -391,9 +476,9 @@ fn title_buttons(
         &painter,
         l::menu(origin),
         TitleButton::Menu,
-        menu.is_pointer_button_down_on(),
+        widgets::pressed(&menu),
     );
-    egui::Popup::menu(&menu).show(|ui| main_menu(ui, ctl, actions));
+    Popup::menu(&menu).show(|ui| main_menu(ui, ctl, actions));
     for (rect, which, label, action) in [
         (
             l::minimize(origin),
@@ -410,7 +495,7 @@ fn title_buttons(
         (l::close(origin), TitleButton::Close, "Close", Action::Quit),
     ] {
         let r = widgets::button(ui, Id::unique(label), rect, label);
-        look.title_button(&painter, rect, which, r.is_pointer_button_down_on());
+        look.title_button(&painter, rect, which, widgets::pressed(&r));
         if r.clicked() {
             actions.push(action);
         }
@@ -428,7 +513,7 @@ fn show_shaded(
     let bar = Rect::from_min_size(origin, vec2(layout::WIDTH, layout::SHADE_HEIGHT));
     look.title_bar(&painter, bar, TitleKind::Shade, true);
     let drag = drag_area(ui, Id::unique("main_title"), bar);
-    egui::Popup::context_menu(&drag).show(|ui| main_menu(ui, ctl, actions));
+    context_menu(ui, &drag, bar, ctl, actions);
     if drag.double_clicked() {
         actions.push(Action::ToggleShade);
     }
@@ -460,7 +545,7 @@ fn show_shaded(
         #[allow(clippy::cast_precision_loss)]
         let rect = Rect::from_min_size(origin + vec2(168.0 + 10.0 * i as f32, 3.0), vec2(9.0, 9.0));
         let r = widgets::button(ui, Id::unique(label), rect, label);
-        look.transport(&painter, rect, glyph, r.is_pointer_button_down_on());
+        look.transport(&painter, rect, glyph, widgets::pressed(&r));
         if r.clicked() {
             actions.push(action);
         }

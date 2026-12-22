@@ -72,6 +72,18 @@ pub fn format_duration(duration: Duration) -> String {
     }
 }
 
+/// Cleans text from tags or a stream for one-line displays: control characters (line breaks,
+/// tabs, NULs) become spaces and the ends are trimmed. Returns `None` if nothing is left.
+#[must_use]
+pub fn single_line(text: &str) -> Option<String> {
+    let cleaned: String = text
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
 /// Formats an optional duration, using `--:--` when unknown.
 #[must_use]
 pub fn format_optional_duration(duration: Option<Duration>) -> String {
@@ -194,17 +206,6 @@ pub fn khz_text(sample_rate: Option<u32>) -> String {
     sample_rate.map_or_else(|| "  ".to_owned(), |r| format!("{:>2}", (r / 1000).min(99)))
 }
 
-/// Tooltip text for the volume slider, on a scale that goes to eleven.
-#[must_use]
-pub fn volume_tooltip(volume: f32) -> String {
-    let eleven = (volume.clamp(0.0, 1.0) * 11.0 * 10.0).round() / 10.0;
-    if eleven >= 11.0 {
-        "Volume: 11 (one louder)".to_owned()
-    } else {
-        format!("Volume: {eleven:.1} / 11")
-    }
-}
-
 /// Tooltip text for the balance slider.
 #[must_use]
 pub fn balance_tooltip(balance: f32) -> String {
@@ -245,6 +246,20 @@ mod tests {
 
     fn s(secs: u64) -> Duration {
         Duration::from_secs(secs)
+    }
+
+    #[test]
+    fn single_line_drops_control_characters() {
+        assert_eq!(
+            single_line("Line one\r\nline\ttwo\0").as_deref(),
+            Some("Line one  line two")
+        );
+        assert_eq!(
+            single_line("  Caf\u{e9} \u{1b}[0m ").as_deref(),
+            Some("Caf\u{e9}  [0m")
+        );
+        assert_eq!(single_line(" \n\t "), None);
+        assert_eq!(single_line(""), None);
     }
 
     #[test]
@@ -362,14 +377,6 @@ mod tests {
         assert_eq!(khz_text(Some(8_000)), " 8");
         assert_eq!(khz_text(Some(192_000)), "99");
         assert_eq!(khz_text(None), "  ");
-    }
-
-    #[test]
-    fn volume_goes_to_eleven() {
-        assert_eq!(volume_tooltip(1.0), "Volume: 11 (one louder)");
-        assert_eq!(volume_tooltip(2.0), "Volume: 11 (one louder)");
-        assert_eq!(volume_tooltip(0.0), "Volume: 0.0 / 11");
-        assert_eq!(volume_tooltip(0.5), "Volume: 5.5 / 11");
     }
 
     #[test]

@@ -102,7 +102,7 @@ impl MediaControls for SystemMediaControls {
 }
 
 /// Whether a D-Bus session bus is reachable (MPRIS needs one; souvlaki panics on its own thread
-/// without it). Always `true` off Linux.
+/// without it: see `AGENTS.md`). Always `true` off Linux.
 #[must_use]
 pub fn session_bus_available() -> bool {
     if !cfg!(target_os = "linux") {

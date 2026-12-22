@@ -380,7 +380,10 @@ impl Read for StreamSource {
                     "stream stopped",
                 ));
             }
-            if buf.buffering && !buf.closed && buf.data.len() < PREBUFFER_BYTES {
+            // No data for so long: the server stopped sending. What did arrive is still played.
+            let stalled = buf.last_fill.elapsed() >= self.stall_timeout;
+            let last_of_it = buf.closed || (stalled && !buf.data.is_empty());
+            if buf.buffering && !last_of_it && buf.data.len() < PREBUFFER_BYTES {
                 // Report pre-buffer progress in 10 % steps.
                 let pct = u8::try_from(buf.data.len() * 100 / PREBUFFER_BYTES).unwrap_or(100);
                 let step = pct / 10 * 10;
@@ -413,8 +416,7 @@ impl Read for StreamSource {
             } else {
                 buf.buffering = true;
             }
-            // Waiting for data: give up on a server that stopped sending.
-            if buf.last_fill.elapsed() >= self.stall_timeout {
+            if stalled {
                 inner.stalled.store(true, Ordering::Release);
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::TimedOut,
@@ -646,6 +648,32 @@ mod tests {
         // ...then the stall is reported instead of buffering forever.
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(err.to_string().contains("stalled"));
+    }
+
+    #[test]
+    fn a_little_that_came_in_before_a_stall_is_played_too() {
+        /// Between two parts of a body: long enough for playback to run dry.
+        struct Pause;
+        impl Read for Pause {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                std::thread::sleep(Duration::from_millis(100));
+                Ok(0)
+            }
+        }
+        let body = std::io::repeat(0).take(PREBUFFER_BYTES as u64);
+        let (on, _events) = collector();
+        let mut src = StreamSource::spawn(
+            Box::new(body.chain(Pause).chain(Stalls(10_000))),
+            0,
+            Arc::new(AtomicU64::new(0)),
+            0,
+            on,
+        )
+        .with_stall_timeout(Duration::from_millis(500));
+        let mut got = Vec::new();
+        let err = src.read_to_end(&mut got).unwrap_err();
+        assert_eq!(got.len(), PREBUFFER_BYTES + 10_000);
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
     }
 
     #[test]

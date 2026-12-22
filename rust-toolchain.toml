@@ -1,6 +1,6 @@
 # Pinned so lints and formatting are identical locally and in CI (new stable releases add
 # clippy lints). Bump deliberately.
 [toolchain]
-channel = "1.97.0"
+channel = "1.100.1"
 components = ["rustfmt", "clippy", "llvm-tools-preview"]
 profile = "minimal"

@@ -2,13 +2,13 @@
 
 mod common;
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek, SeekFrom};
 use std::time::Duration;
 
-use common::{fixture, frame_index, write_index_wav};
+use common::{fixture, frame_index, write_index_wav, write_wav};
 use eleven_audio::AudioError;
 use eleven_audio::decoder::Decoder;
-use symphonia::core::io::ReadOnlySource;
+use symphonia::core::io::{MediaSource, ReadOnlySource};
 
 fn decode_all(d: &mut Decoder) -> Vec<f32> {
     let mut out = Vec::new();
@@ -32,6 +32,7 @@ fn every_fixture_decodes_with_expected_properties() {
         ("tone.mp3", 44_100, 2, "mp3", false),
         ("tone.ogg", 44_100, 2, "vorbis", false),
         ("tone.m4a", 44_100, 2, "aac", false),
+        ("tone.webm", 44_100, 2, "vorbis", false),
     ];
     for (name, rate, channels, codec, lossless) in cases {
         let mut d = Decoder::open_file(&fixture(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
@@ -120,18 +121,135 @@ fn seeking_is_sample_accurate() {
 
 #[test]
 fn compressed_fixtures_seek_and_continue() {
-    for name in ["tone.flac", "tone.mp3", "tone.ogg"] {
+    for name in ["tone.flac", "tone.mp3", "tone.ogg", "tone.m4a", "tone.webm"] {
         let mut d = Decoder::open_file(&fixture(name)).unwrap();
-        d.seek(Duration::from_millis(500))
-            .unwrap_or_else(|e| panic!("{name}: {e}"));
-        let rest = decode_all(&mut d);
-        #[allow(clippy::cast_precision_loss)]
-        let secs = rest.len() as f64 / 2.0 / 44_100.0;
-        assert!(
-            (secs - 0.5).abs() < 0.1,
-            "{name}: {secs} s left after seeking to 0.5 s"
+        let whole = decode_all(&mut d).len();
+        d.seek(Duration::ZERO).unwrap();
+        assert_eq!(
+            decode_all(&mut d).len(),
+            whole,
+            "{name}: from the start again"
         );
+        let mut d = Decoder::open_file(&fixture(name)).unwrap();
+        // The second time the file has been read to its end.
+        for from in ["the start", "the end"] {
+            d.seek(Duration::from_millis(500))
+                .unwrap_or_else(|e| panic!("{name}: {e}"));
+            let secs = seconds(&decode_all(&mut d), 44_100);
+            assert!(
+                (secs - 0.5).abs() < 0.1,
+                "{name}: {secs} s left after seeking to 0.5 s from {from}"
+            );
+        }
     }
+}
+
+/// The playing time of interleaved stereo audio.
+#[allow(clippy::cast_precision_loss)]
+fn seconds(stereo: &[f32], rate: u32) -> f64 {
+    stereo.len() as f64 / 2.0 / f64::from(rate)
+}
+
+/// A mono IMA ADPCM WAV with 1017 samples a block. Each block is silent but for its level: 100
+/// times the number of the block, starting over every 300 blocks.
+fn adpcm_wav(blocks: u16) -> Vec<u8> {
+    let data = u32::from(blocks) * 512;
+    let mut b = Vec::new();
+    b.extend_from_slice(b"RIFF");
+    b.extend_from_slice(&(4 + 28 + 12 + 8 + data).to_le_bytes());
+    b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&20u32.to_le_bytes());
+    for v in [0x11u16, 1] {
+        b.extend_from_slice(&v.to_le_bytes()); // IMA ADPCM, mono
+    }
+    b.extend_from_slice(&8_000u32.to_le_bytes());
+    b.extend_from_slice(&(8_000u32 * 512 / 1_017).to_le_bytes());
+    for v in [512u16, 4, 2, 1_017] {
+        b.extend_from_slice(&v.to_le_bytes()); // block size, bits, extra bytes, block length
+    }
+    b.extend_from_slice(b"fact");
+    b.extend_from_slice(&4u32.to_le_bytes());
+    b.extend_from_slice(&(u32::from(blocks) * 1_017).to_le_bytes());
+    b.extend_from_slice(b"data");
+    b.extend_from_slice(&data.to_le_bytes());
+    for block in 0..blocks {
+        b.extend_from_slice(&(block % 300 * 100).to_le_bytes());
+        b.resize(b.len() + 510, 0);
+    }
+    b
+}
+
+#[test]
+fn adpcm_wavs_can_seek() {
+    // symphonia's own seek lands a thousand times too far: usually past the end, which looked
+    // like the end of the track.
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("adpcm.wav");
+    std::fs::write(&path, adpcm_wav(1_100)).unwrap();
+    let mut d = Decoder::open_file(&path).unwrap();
+    for (target, block) in [(5.0f64, 39u8), (0.2, 1), (1.0, 7), (0.0, 0), (139.0, 193)] {
+        d.seek(Duration::from_secs_f64(target)).unwrap();
+        let mut out = Vec::new();
+        assert!(d.decode_next(&mut out).unwrap(), "{target} s is the end");
+        let level = out[0] * 32_768.0 / 100.0;
+        assert!(
+            (level - f32::from(block)).abs() < 0.5,
+            "seek {target}: block {level}, want {block}"
+        );
+        let left = 1_100.0 * 1_017.0 / 8_000.0 - target;
+        let played = seconds(&out, 8_000) + seconds(&decode_all(&mut d), 8_000);
+        assert!((played - left).abs() < 0.01, "{played} s of {left} s left");
+    }
+}
+
+#[test]
+fn joined_mp3s_play_to_the_end() {
+    // The header at the start gives the length of the first part only.
+    let one = std::fs::read(fixture("tone.mp3")).unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let play = |bytes: &[u8]| {
+        let path = dir.path().join("joined.mp3");
+        std::fs::write(&path, bytes).unwrap();
+        let mut d = Decoder::open_file(&path).unwrap();
+        let samples = decode_all(&mut d);
+        let loud = samples.iter().filter(|s| s.abs() > 0.05).count();
+        (seconds(&samples, 44_100), loud)
+    };
+    let (alone, loud) = play(&one);
+    assert!((alone - 1.0).abs() < 0.001, "padding is cut: {alone} s");
+    let (both, loud_both) = play(&[&one[..], &one[..]].concat());
+    assert!((both - 2.0).abs() < 0.1, "{both} s");
+    assert!(loud_both > loud * 19 / 10, "the second part is audible");
+}
+
+#[test]
+fn surround_is_mixed_down() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("surround.wav");
+    // Front left and right, centre, subwoofer, back left and right.
+    let heard = |playing: &dyn Fn(u16) -> bool| {
+        write_wav(
+            &path,
+            8_000,
+            6,
+            100,
+            |_, c| {
+                if playing(c) { i16::MAX } else { 0 }
+            },
+        );
+        let mut d = Decoder::open_file(&path).unwrap();
+        assert_eq!(d.info().channels, 6);
+        let out = decode_all(&mut d);
+        (out[0], out[1])
+    };
+    let (l, r) = heard(&|c| c == 2);
+    assert!(l > 0.2 && (l - r).abs() < 1e-6, "the centre: {l} {r}");
+    let (l, r) = heard(&|c| c == 0);
+    assert!(l > 0.3 && r == 0.0, "front left: {l} {r}");
+    let (l, r) = heard(&|c| c == 5);
+    assert!(l == 0.0 && r > 0.2, "back right: {l} {r}");
+    let (l, r) = heard(&|_| true);
+    assert!(l > 0.99 && l <= 1.0 && r <= 1.0, "no clipping: {l} {r}");
 }
 
 #[test]
@@ -157,4 +275,82 @@ fn unseekable_sources_report_and_refuse_seeks() {
     assert!(format!("{d:?}").contains("Decoder"));
     d.info_mut().title = Some("x".into());
     assert_eq!(d.info().title.as_deref(), Some("x"));
+}
+
+/// An in-memory source that panics on the first read after `limit` bytes have been read:
+/// a stand-in for a demuxer or codec bug that malformed input triggers.
+struct PanicsAfter {
+    data: Cursor<Vec<u8>>,
+    limit: usize,
+    read: usize,
+}
+
+impl PanicsAfter {
+    fn new(data: Vec<u8>, limit: usize) -> Self {
+        Self {
+            data: Cursor::new(data),
+            limit,
+            read: 0,
+        }
+    }
+}
+
+impl Read for PanicsAfter {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        assert!(self.read < self.limit, "simulated decoder crash");
+        let n = self.data.read(buf)?;
+        self.read += n;
+        Ok(n)
+    }
+}
+
+impl Seek for PanicsAfter {
+    fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+        self.data.seek(pos)
+    }
+}
+
+impl MediaSource for PanicsAfter {
+    fn is_seekable(&self) -> bool {
+        true
+    }
+    fn byte_len(&self) -> Option<u64> {
+        u64::try_from(self.data.get_ref().len()).ok()
+    }
+}
+
+fn index_wav_bytes(frames: u32) -> Vec<u8> {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("index.wav");
+    write_index_wav(&path, 8_000, frames);
+    std::fs::read(path).unwrap()
+}
+
+#[test]
+fn a_crash_while_opening_is_an_error() {
+    let source = PanicsAfter::new(index_wav_bytes(8_000), 0);
+    let err = Decoder::open_source(Box::new(source), Some("wav"), None).unwrap_err();
+    assert!(matches!(err, AudioError::Decode(_)), "{err}");
+    assert!(err.to_string().contains("crashed"), "{err}");
+}
+
+#[test]
+fn a_decoder_that_crashed_fails_from_then_on() {
+    // 2 MB of audio; the source breaks after 256 KiB, well past the header.
+    let source = PanicsAfter::new(index_wav_bytes(500_000), 256 * 1024);
+    let mut d = Decoder::open_source(Box::new(source), Some("wav"), None).unwrap();
+    let mut out = Vec::new();
+    let err = loop {
+        match d.decode_next(&mut out) {
+            Ok(true) => {}
+            Ok(false) => panic!("reached the end without hitting the crash"),
+            Err(e) => break e,
+        }
+    };
+    assert!(err.to_string().contains("crashed"), "{err}");
+    assert!(!out.is_empty(), "audio before the crash was decoded");
+    // The decoder's state is suspect now: no more decoding, and no seek to revive it.
+    assert!(d.decode_next(&mut out).is_err());
+    assert!(d.seek(Duration::ZERO).is_err());
+    assert!(d.decode_next(&mut out).is_err());
 }

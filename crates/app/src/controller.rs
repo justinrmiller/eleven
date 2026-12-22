@@ -5,24 +5,28 @@
 //! which makes all of this testable with fakes.
 
 use std::collections::HashSet;
+use std::ffi::OsStr;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use eleven_core::analyzer::{Analyzer, oscilloscope};
 use eleven_core::eq::{BANDS, EqPreset, MAX_GAIN_DB, builtin_presets};
-use eleven_core::format::{ClockDisplay, Marquee, marquee_text};
+use eleven_core::format::{ClockDisplay, Marquee, marquee_text, single_line};
 use eleven_core::playlist::{Entry, SortKey};
 use eleven_core::playlist_io::{self, PlaylistItem};
 use eleven_core::{
-    Config, Location, PlaybackState, PlayerEvent, Playlist, SelectMode, TrackInfo, VisMode,
-    is_audio_path,
+    Config, EntryId, Location, PlaybackState, PlayerEvent, Playlist, SelectMode, TrackInfo,
+    VisMode, is_audio_path,
 };
 
 use crate::backend::{Backend, MediaCommand, MediaControls, TagReader};
 
 /// How long transient messages stay in the title display, in seconds.
 const MESSAGE_SECS: f32 = 3.0;
+/// How long the visualiser keeps showing the last samples while no new ones come in, in seconds:
+/// longer than any sound card's block, too short to look stuck when playback stalls.
+const VIS_HOLD_SECS: f32 = 0.25;
 /// Number of oscilloscope points (one per visualiser pixel column).
 pub const SCOPE_POINTS: usize = 76;
 /// Maximum directory depth when adding folders (guards against symlink loops).
@@ -73,6 +77,35 @@ fn absolute(path: &Path) -> PathBuf {
     std::path::absolute(path).unwrap_or_else(|_| path.to_owned())
 }
 
+/// What the OS media controls were last told: state, title, artist and length.
+type Published = (PlaybackState, String, Option<String>, Option<Duration>);
+
+/// Reads the entries of files, folders (recursively) and playlist files, without adding them.
+/// Also returns the last failure, worded for the title display.
+fn read_items(paths: &[PathBuf]) -> (Vec<PlaylistItem>, Option<String>) {
+    let mut items = Vec::new();
+    let mut error = None;
+    for path in paths {
+        if path.is_dir() {
+            let mut files = Vec::new();
+            collect_audio_files(path, 0, &mut HashSet::new(), &mut files);
+            items.extend(
+                files
+                    .into_iter()
+                    .map(|f| PlaylistItem::new(Location::File(f))),
+            );
+        } else if playlist_io::is_playlist_path(path) {
+            match playlist_io::load(path) {
+                Ok(listed) => items.extend(listed),
+                Err(e) => error = Some(format!("Cannot load playlist: {e}")),
+            }
+        } else if path.is_file() && is_audio_path(path) {
+            items.push(PlaylistItem::new(Location::File(path.clone())));
+        }
+    }
+    (items, error)
+}
+
 /// The player.
 pub struct Controller {
     config: Config,
@@ -82,15 +115,20 @@ pub struct Controller {
     media: Box<dyn MediaControls>,
     persistence: Persistence,
     analyzer: Analyzer,
-    vis_buffer: Vec<f32>,
+    /// The latest visualiser samples, oldest first, and for how long none have come in.
+    vis_history: Vec<f32>,
+    vis_idle: f32,
     scope: Vec<f32>,
     marquee: Marquee,
+    /// The entry being played, as it was when it started: it can be removed from the playlist
+    /// and play on. Read it with [`Controller::playing_entry`].
+    playing: Option<Entry>,
     track: Option<TrackInfo>,
     stream_title: Option<String>,
     buffering: Option<u8>,
     message: Option<(String, f32)>,
     consecutive_errors: usize,
-    last_published: Option<(PlaybackState, String)>,
+    last_published: Option<Published>,
     /// Generation of the track requested from the backend, until it stops, ends or fails.
     /// Events for any other generation are stale. While a stream connects and buffers, this
     /// is set although the backend still reports `Stopped`.
@@ -126,9 +164,11 @@ impl Controller {
             media,
             persistence,
             analyzer: Analyzer::default(),
-            vis_buffer: Vec::new(),
+            vis_history: Vec::new(),
+            vis_idle: 0.0,
             scope: vec![0.0; SCOPE_POINTS],
             marquee: Marquee::new(""),
+            playing: None,
             track: None,
             stream_title: None,
             buffering: None,
@@ -208,13 +248,32 @@ impl Controller {
         self.backend.position()
     }
 
+    /// The entry that is playing, paused or starting, also after it was removed from the
+    /// playlist.
+    #[must_use]
+    pub fn playing_entry(&self) -> Option<&Entry> {
+        let started = self.playing.as_ref()?;
+        Some(self.listed(started.id()).unwrap_or(started))
+    }
+
+    /// The entry with this id, if it is in the playlist or playing.
+    #[must_use]
+    pub fn entry(&self, id: EntryId) -> Option<&Entry> {
+        self.listed(id)
+            .or_else(|| self.playing_entry().filter(|e| e.id() == id))
+    }
+
+    fn listed(&self, id: EntryId) -> Option<&Entry> {
+        self.playlist.get(self.playlist.index_of(id)?)
+    }
+
     /// Length of the current track, if known.
     #[must_use]
     pub fn duration(&self) -> Option<Duration> {
         self.track
             .as_ref()
             .and_then(|t| t.duration)
-            .or_else(|| self.playlist.current().and_then(|e| e.duration))
+            .or_else(|| self.display_entry().and_then(|(_, e)| e.duration))
     }
 
     /// Whether the current track can be seeked.
@@ -309,7 +368,7 @@ impl Controller {
             } else {
                 self.playlist.update_metadata(id, None, None, tags.duration);
             }
-            // The title display shows the current entry, or the first one when nothing is.
+            // The title display shows this entry.
             if shown == Some(id) && self.stream_title.is_none() {
                 self.refresh_marquee();
             }
@@ -331,16 +390,27 @@ impl Controller {
     }
 
     fn update_vis(&mut self, dt: f32) {
-        self.vis_buffer.clear();
-        self.backend.drain_vis(&mut self.vis_buffer);
+        let had = self.vis_history.len();
+        self.backend.drain_vis(&mut self.vis_history);
+        if self.vis_history.len() > had {
+            self.vis_idle = 0.0;
+        } else {
+            self.vis_idle += dt;
+        }
+        let keep = self.analyzer.fft_size().max(SCOPE_POINTS * 4);
+        let extra = self.vis_history.len().saturating_sub(keep);
+        self.vis_history.drain(..extra);
+        // Sound cards take audio in blocks, often less than once per frame. In between, the
+        // last samples are still what is being heard: keep showing them.
         let playing = self.state() == PlaybackState::Playing;
-        if playing && !self.vis_buffer.is_empty() {
+        if playing && self.vis_idle < VIS_HOLD_SECS && !self.vis_history.is_empty() {
             // The visualiser tap runs after resampling, at the device rate.
             self.analyzer.set_sample_rate(self.backend.output_rate());
-            self.analyzer.update(&self.vis_buffer, dt);
-            let tail = self.vis_buffer.len().saturating_sub(SCOPE_POINTS * 4);
-            self.scope = oscilloscope(&self.vis_buffer[tail..], SCOPE_POINTS);
+            self.analyzer.update(&self.vis_history, dt);
+            let tail = self.vis_history.len().saturating_sub(SCOPE_POINTS * 4);
+            self.scope = oscilloscope(&self.vis_history[tail..], SCOPE_POINTS);
         } else {
+            self.vis_history.clear();
             self.analyzer.decay(dt);
             for s in &mut self.scope {
                 *s *= 0.8;
@@ -351,11 +421,15 @@ impl Controller {
     fn handle_event(&mut self, event: PlayerEvent) {
         match event {
             PlayerEvent::Started(info) => {
+                self.name_station(&info);
                 self.track = Some(info);
                 self.stream_title = None;
                 self.buffering = None;
                 self.consecutive_errors = 0;
                 self.analyzer.reset();
+                self.vis_history.clear();
+                // Also when the same track starts over: its position went back to the start.
+                self.last_published = None;
                 self.refresh_marquee();
                 self.apply_auto_preset();
             }
@@ -367,11 +441,8 @@ impl Controller {
                 self.buffering = (pct < 100).then_some(pct);
                 self.refresh_marquee();
             }
+            // Not the entry's title: that names the station, and is saved with the playlist.
             PlayerEvent::StreamTitle(title) => {
-                if let Some(id) = self.playlist.current_id() {
-                    self.playlist
-                        .update_metadata(id, Some(title.clone()), None, None);
-                }
                 self.stream_title = Some(title);
                 self.refresh_marquee();
             }
@@ -398,9 +469,25 @@ impl Controller {
         }
     }
 
+    /// Titles a stream entry that has only its URL with the name the station gives itself.
+    fn name_station(&mut self, info: &TrackInfo) {
+        let Some(name) = info.title.as_deref().and_then(single_line) else {
+            return;
+        };
+        if let Some(entry) = self.playing_entry()
+            && entry.location.is_url()
+            // A saved playlist gives an untitled entry its URL as the title.
+            && entry.display_title() == entry.location.display_name()
+        {
+            let id = entry.id();
+            self.playlist.update_metadata(id, Some(name), None, None);
+        }
+    }
+
     /// Forgets the track that just stopped, ended or failed: its length, stream title and
     /// buffering state must not label the next entry shown.
     fn end_track(&mut self) {
+        self.playing = None;
         self.generation = None;
         self.buffering = None;
         self.track = None;
@@ -435,14 +522,23 @@ impl Controller {
     }
 
     fn publish_media_state(&mut self) {
-        let state = self.state();
-        let title = self.current_title();
-        if self.last_published.as_ref() != Some(&(state, title.clone())) {
-            let artist = self.playlist.current().and_then(|e| e.artist.clone());
-            self.media
-                .set_metadata(&title, artist.as_deref(), self.duration());
-            self.media.set_playback(state, self.position());
-            self.last_published = Some((state, title));
+        let shown = self.display_entry().map(|(_, e)| e);
+        // Without the artist, which is told separately.
+        let title = match (&self.stream_title, shown.and_then(|e| e.title.as_ref())) {
+            (Some(title), _) | (None, Some(title)) => title.clone(),
+            (None, None) => self.current_title(),
+        };
+        let now: Published = (
+            self.state(),
+            title,
+            shown.and_then(|e| e.artist.clone()),
+            self.duration(),
+        );
+        if self.last_published.as_ref() != Some(&now) {
+            let (state, title, artist, duration) = &now;
+            self.media.set_metadata(title, artist.as_deref(), *duration);
+            self.media.set_playback(*state, self.position());
+            self.last_published = Some(now);
         }
     }
 
@@ -452,26 +548,27 @@ impl Controller {
         self.refresh_marquee();
     }
 
-    /// The entry the title display describes: the current track, or else the first entry
-    /// (what Play would start).
-    fn display_entry(&self) -> Option<(usize, &Entry)> {
-        match self.playlist.current_index() {
-            Some(i) => self.playlist.get(i).map(|e| (i, e)),
-            None => self.playlist.get(0).map(|e| (0, e)),
+    /// The entry the title display describes, with its place in the playlist: what is playing
+    /// (which may have been removed from the playlist), or else what Play would start.
+    fn display_entry(&self) -> Option<(Option<usize>, &Entry)> {
+        if let Some(e) = self.playing_entry() {
+            return Some((self.playlist.index_of(e.id()), e));
         }
+        let i = self.playlist.play_target()?;
+        self.playlist.get(i).map(|e| (Some(i), e))
+    }
+
+    /// Id of the entry the title display describes.
+    #[must_use]
+    pub fn displayed_id(&self) -> Option<EntryId> {
+        self.display_entry().map(|(_, e)| e.id())
     }
 
     fn current_title(&self) -> String {
-        if let Some(t) = &self.stream_title {
-            return t.clone();
-        }
-        match self.display_entry() {
-            Some((_, e)) => e.display_title(),
-            None => self
-                .track
-                .as_ref()
-                .and_then(|t| t.title.clone())
-                .unwrap_or_default(),
+        match (&self.stream_title, self.display_entry()) {
+            (Some(title), _) => title.clone(),
+            (None, Some((_, e))) => e.display_title(),
+            (None, None) => String::new(),
         }
     }
 
@@ -480,15 +577,10 @@ impl Controller {
             msg.clone()
         } else if let Some(pct) = self.buffering {
             format!("Buffering... {pct}%")
-        } else if let Some((index, entry)) = self.display_entry() {
-            let duration = if self.stream_title.is_some() {
-                None
-            } else if self.playlist.current_index() == Some(index) {
-                self.duration()
-            } else {
-                entry.duration
-            };
-            marquee_text(Some(index + 1), &self.current_title(), duration)
+        } else if let Some((index, _)) = self.display_entry() {
+            // The length is the whole stream's, if anything's: not the song's.
+            let duration = self.duration().filter(|_| self.stream_title.is_none());
+            marquee_text(index.map(|i| i + 1), &self.current_title(), duration)
         } else {
             "eleven - it goes to eleven".to_owned()
         };
@@ -503,6 +595,7 @@ impl Controller {
             return;
         };
         let location = entry.location.clone();
+        self.playing = Some(entry.clone());
         self.track = None;
         self.stream_title = None;
         self.buffering = location.is_url().then_some(0);
@@ -516,11 +609,10 @@ impl Controller {
         match self.state() {
             PlaybackState::Paused => self.backend.resume(),
             _ => {
-                if self.playlist.current().is_none() && self.playlist.next_track().is_none() {
-                    return;
+                if self.playlist.start().is_some() {
+                    self.consecutive_errors = 0;
+                    self.play_current();
                 }
-                self.consecutive_errors = 0;
-                self.play_current();
             }
         }
     }
@@ -720,7 +812,9 @@ impl Controller {
     /// The preset name used by AUTO for the current track: its file name (or URL).
     #[must_use]
     pub fn auto_preset_name(&self) -> Option<String> {
-        self.playlist.current().map(|e| e.location.display_name())
+        self.playing_entry()
+            .or_else(|| self.playlist.current())
+            .map(|e| e.location.display_name())
     }
 
     /// Saves the current gains as the AUTO preset for the current track; returns its name.
@@ -760,43 +854,102 @@ impl Controller {
     // ----------------------------------------------------------------------------------------
     // Playlist contents
 
+    /// Adds command-line arguments (files, folders, playlists, stream URLs and the `file://`
+    /// URIs desktop launchers pass for `%U`) and plays the first entry added.
+    pub fn open_args<S: AsRef<OsStr>>(&mut self, args: &[S]) {
+        let before = self.playlist.len();
+        for arg in args {
+            let arg = arg.as_ref();
+            // Only a file name can be anything but UTF-8.
+            let url = arg.to_str().unwrap_or_default();
+            let lower = url.to_ascii_lowercase();
+            if lower.starts_with("http://") || lower.starts_with("https://") {
+                self.add_location(url);
+            } else if lower.starts_with("file://") {
+                if let Location::File(path) = Location::parse(url, None) {
+                    self.add_paths(&[path]);
+                }
+            } else {
+                // Taken verbatim: a file name may start or end with spaces.
+                self.add_paths(&[PathBuf::from(arg)]);
+            }
+        }
+        if self.playlist.len() > before {
+            self.play_index(before);
+        }
+    }
+
     /// Adds files, folders (recursively) and playlist files. Returns the number of entries
     /// added. Tags are requested for new local files.
     pub fn add_paths(&mut self, paths: &[PathBuf]) -> usize {
-        let paths: Vec<PathBuf> = paths.iter().map(|p| absolute(p)).collect();
-        let paths = paths.as_slice();
-        let mut added = 0;
-        for path in paths {
-            if path.is_dir() {
-                let mut files = Vec::new();
-                collect_audio_files(path, 0, &mut HashSet::new(), &mut files);
-                for f in &files {
-                    self.add_file(f);
-                    added += 1;
-                }
-            } else if playlist_io::is_playlist_path(path) {
-                added += self.load_playlist(path);
-            } else if path.is_file() && is_audio_path(path) {
-                self.add_file(path);
-                added += 1;
-            }
+        self.add(paths).0
+    }
+
+    /// Like [`Controller::add_paths`], and says in the title display how many `things` were
+    /// added, or what went wrong.
+    pub fn add_paths_and_report(&mut self, paths: &[PathBuf], things: &str) {
+        if let (n, true) = self.add(paths) {
+            self.show_message(&format!("Added {n} {things}"));
         }
-        if let Some(parent) = paths.first().and_then(|p| {
+    }
+
+    /// Returns the number of entries added and whether every path could be read. A failure is
+    /// shown in the title display.
+    fn add(&mut self, paths: &[PathBuf]) -> (usize, bool) {
+        let paths = self.chosen(paths);
+        let (items, error) = read_items(&paths);
+        let added = self.append(items);
+        if let Some(e) = &error {
+            self.show_message(e);
+        }
+        (added, error.is_none())
+    }
+
+    /// Replaces the playlist with the entries of `paths`. If there are none (a playlist file
+    /// that can't be read, say) the old playlist stays.
+    pub fn replace_playlist(&mut self, paths: &[PathBuf]) {
+        let paths = self.chosen(paths);
+        let (items, error) = read_items(&paths);
+        if items.is_empty() {
+            self.show_message(error.as_deref().unwrap_or("Nothing to load in there"));
+            return;
+        }
+        self.playlist.clear();
+        self.append(items);
+        if let Some(e) = &error {
+            self.show_message(e);
+        }
+    }
+
+    /// Makes chosen paths absolute and remembers their folder for the next file dialog.
+    fn chosen(&mut self, paths: &[PathBuf]) -> Vec<PathBuf> {
+        let paths: Vec<PathBuf> = paths.iter().map(|p| absolute(p)).collect();
+        let folder = paths.first().and_then(|p| {
             if p.is_dir() {
                 Some(p.as_path())
             } else {
                 p.parent()
             }
-        }) {
-            self.config.last_directory = Some(parent.to_owned());
+        });
+        if let Some(folder) = folder {
+            self.config.last_directory = Some(folder.to_owned());
         }
-        self.refresh_marquee();
-        added
+        paths
     }
 
-    fn add_file(&mut self, path: &Path) {
-        let id = self.playlist.push(Location::File(path.to_owned()));
-        self.tags.request(id, path);
+    /// Appends entries, requesting tags for local files; returns how many.
+    fn append(&mut self, items: Vec<PlaylistItem>) -> usize {
+        let n = items.len();
+        for item in items {
+            let id = self
+                .playlist
+                .push_with(item.location.clone(), item.title, item.duration);
+            if let Location::File(p) = &item.location {
+                self.tags.request(id, p);
+            }
+        }
+        self.refresh_marquee();
+        n
     }
 
     /// Adds a stream URL (or a path typed by hand).
@@ -820,19 +973,7 @@ impl Controller {
     /// Appends a playlist file's entries; returns how many were added.
     pub fn load_playlist(&mut self, path: &Path) -> usize {
         match playlist_io::load(path) {
-            Ok(items) => {
-                let n = items.len();
-                for item in items {
-                    let id =
-                        self.playlist
-                            .push_with(item.location.clone(), item.title, item.duration);
-                    if let Location::File(p) = &item.location {
-                        self.tags.request(id, p);
-                    }
-                }
-                self.refresh_marquee();
-                n
-            }
+            Ok(items) => self.append(items),
             Err(e) => {
                 self.show_message(&format!("Cannot load playlist: {e}"));
                 0
@@ -858,6 +999,27 @@ impl Controller {
     /// Returns a description of the failure.
     pub fn save_playlist(&mut self, path: &Path) -> Result<(), String> {
         playlist_io::save(path, &self.playlist_items()).map_err(|e| e.to_string())
+    }
+
+    /// Saves the playlist where the user chose to, and says in the title display how it went.
+    ///
+    /// A name without a playlist extension gets `.m3u`: loading goes by the extension.
+    pub fn save_playlist_as(&mut self, path: &Path) {
+        let mut path = path.to_owned();
+        if !playlist_io::is_playlist_path(&path) {
+            path.as_mut_os_string().push(".m3u");
+            // The dialog asked about replacing the name as typed, not this one.
+            if path.exists() {
+                let name = path.file_name().unwrap_or_default().to_string_lossy();
+                self.show_message(&format!("Not saved: {name} already exists"));
+                return;
+            }
+        }
+        let msg = match self.save_playlist(&path) {
+            Ok(()) => "Playlist saved".to_owned(),
+            Err(e) => format!("Cannot save playlist: {e}"),
+        };
+        self.show_message(&msg);
     }
 
     /// Sorts the playlist.
@@ -1454,8 +1616,9 @@ mod tests {
         r.c.update(0.0);
         assert_eq!(r.c.title_text(), "1. Spinal Tap - Gimme Some Money");
         assert_eq!(
-            r.c.playlist().get(0).unwrap().title.as_deref(),
-            Some("Spinal Tap - Gimme Some Money")
+            r.c.playlist().get(0).unwrap().title,
+            None,
+            "a song is not the station's name"
         );
         assert!(!r.c.add_location("  "));
     }
@@ -1634,6 +1797,297 @@ mod tests {
         }
         assert!(r.c.spectrum().0.iter().all(|&l| l == 0.0));
         assert!(r.c.scope().iter().all(|&s| s.abs() < 1e-3));
+    }
+
+    #[test]
+    fn the_visualiser_is_steady_between_sound_card_blocks() {
+        // A sound card that asks for 4096 samples every 93 ms, and a steady tone.
+        const BLOCK: usize = 4096;
+        let mut r = with_tracks(1);
+        r.c.play();
+        push_event(&r, PlayerEvent::Started(info(true, Some(10))));
+        let (mut heard, mut levels, mut waves) = (0usize, Vec::new(), Vec::new());
+        for frame in 1..=120usize {
+            while heard + BLOCK <= frame * 44_100 / 60 {
+                #[allow(clippy::cast_precision_loss)]
+                let tone = (heard..heard + BLOCK).map(|i| (i as f32 * 0.0625).sin() * 0.5);
+                r.backend.lock().unwrap().vis.extend(tone);
+                heard += BLOCK;
+            }
+            r.c.update(1.0 / 60.0);
+            if frame > 30 {
+                let top = |v: &[f32]| v.iter().copied().fold(0.0, f32::max);
+                levels.push(top(r.c.spectrum().0));
+                waves.push(top(r.c.scope()));
+            }
+        }
+        for (what, tops) in [("bars", levels), ("waveform", waves)] {
+            let low = tops.iter().copied().fold(f32::MAX, f32::min);
+            let high = tops.iter().copied().fold(0.0, f32::max);
+            assert!(low > 0.95 * high, "{what} flicker: {low}..{high}");
+        }
+        // But it does not stay up when playback stalls.
+        for _ in 0..120 {
+            r.c.update(1.0 / 60.0);
+        }
+        assert!(r.c.spectrum().0.iter().all(|&l| l == 0.0));
+    }
+
+    #[test]
+    fn a_removed_track_plays_on_and_keeps_its_place() {
+        let mut r = with_tracks(4);
+        r.c.play_index(1);
+        push_event(&r, PlayerEvent::Started(info(true, Some(180))));
+        r.c.update(0.0);
+        let id = r.c.playlist().current_id().unwrap();
+        r.c.playlist_mut().remove_indices(&[1]);
+        r.c.update(0.0);
+        // It is still what the player shows, now without a number...
+        assert_eq!(r.c.title_text(), "Fake Artist - Title of 01 (3:00)");
+        assert_eq!(r.c.displayed_id(), Some(id));
+        assert_eq!(r.c.entry(id).unwrap().location, file(1));
+        assert_eq!(r.c.auto_preset_name().as_deref(), Some("01"));
+        assert_eq!(
+            r.media.lock().unwrap().title.as_deref(),
+            Some("Title of 01")
+        );
+        // ...and the track that followed it comes next.
+        push_event(&r, PlayerEvent::Finished);
+        r.c.update(0.0);
+        assert_eq!(r.backend.lock().unwrap().plays(), [file(1), file(2)]);
+        assert_eq!(r.c.entry(id), None);
+
+        // Stopped, the display shows what Play starts: here too the track that followed.
+        r.c.stop();
+        r.c.playlist_mut().remove_indices(&[1]);
+        assert!(r.c.title_text().starts_with("2. "), "{}", r.c.title_text());
+        r.c.play();
+        assert_eq!(r.backend.lock().unwrap().plays().last(), Some(&file(3)));
+
+        // With nothing after it, playback ends. Play then starts from the top.
+        r.c.playlist_mut().remove_indices(&[1]);
+        r.backend.lock().unwrap().state = PlaybackState::Stopped;
+        push_event(&r, PlayerEvent::Finished);
+        r.c.update(0.0);
+        assert_eq!(r.backend.lock().unwrap().plays().len(), 3);
+        assert!(!r.c.is_active());
+        r.c.play();
+        assert_eq!(r.backend.lock().unwrap().plays().last(), Some(&file(0)));
+    }
+
+    #[test]
+    fn shuffled_play_starts_the_track_on_display() {
+        for _ in 0..20 {
+            let mut r = rig_with(
+                Config {
+                    shuffle: true,
+                    ..Config::default()
+                },
+                Persistence::default(),
+            );
+            for i in 0..8 {
+                r.c.add_location(&format!("/music/{i:02}.mp3"));
+            }
+            r.c.update(0.0);
+            let shown = r.c.displayed_id();
+            r.c.play();
+            assert_eq!(r.c.playlist().current_id(), shown);
+        }
+    }
+
+    #[test]
+    fn play_after_the_last_shuffled_track_was_removed_starts_all_over() {
+        let mut r = with_tracks(4);
+        r.c.toggle_shuffle();
+        r.c.play();
+        for _ in 0..3 {
+            r.c.next();
+        }
+        let last = r.c.playlist().current_index().unwrap();
+        r.c.playlist_mut().remove_indices(&[last]);
+        r.backend.lock().unwrap().state = PlaybackState::Stopped;
+        push_event(&r, PlayerEvent::Finished);
+        r.c.update(0.0);
+        assert!(!r.c.is_active(), "that was the last one");
+        r.backend.lock().unwrap().calls.clear();
+        r.c.play();
+        for _ in 0..3 {
+            push_event(&r, PlayerEvent::Finished);
+            r.c.update(0.0);
+        }
+        assert_eq!(r.backend.lock().unwrap().plays().len(), 3);
+    }
+
+    #[test]
+    fn stations_keep_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let list = dir.path().join("radio.m3u");
+        std::fs::write(
+            &list,
+            "#EXTM3U\n#EXTINF:-1,My jazz\nhttp://a.example/\nhttp://b.example/\n",
+        )
+        .unwrap();
+        let persistence = Persistence {
+            playlist_file: Some(list.clone()),
+            ..Persistence::default()
+        };
+        let mut r = rig_with(Config::default(), persistence);
+        let station = |name: &str| {
+            PlayerEvent::Started(TrackInfo {
+                title: Some(name.into()),
+                ..info(false, None)
+            })
+        };
+        for (i, name) in ["Jazz 24/7", "Radio\tB"].into_iter().enumerate() {
+            r.c.play_index(i);
+            push_event(&r, station(name));
+            push_event(&r, PlayerEvent::StreamTitle("Artist - Song".into()));
+            r.c.update(0.0);
+            assert_eq!(r.c.title_text(), format!("{}. Artist - Song", i + 1));
+            assert_eq!(
+                r.media.lock().unwrap().title.as_deref(),
+                Some("Artist - Song")
+            );
+        }
+        r.c.save_state().unwrap();
+        let saved = std::fs::read_to_string(&list).unwrap();
+        assert!(
+            saved.contains("My jazz") && saved.contains("Radio B"),
+            "{saved}"
+        );
+        assert!(!saved.contains("Song"), "{saved}");
+    }
+
+    #[test]
+    fn media_controls_follow_restarts_and_late_tags() {
+        let mut r = rig();
+        r.c.add_location("/music/00.mp3");
+        r.c.play();
+        push_event(&r, PlayerEvent::Started(info(true, None)));
+        r.c.update(0.0);
+        let published = |r: &Rig| {
+            let media = r.media.lock().unwrap();
+            (media.title.clone(), media.artist.clone(), media.duration)
+        };
+        let secs = |s| Some(Duration::from_secs(s));
+        assert_eq!(
+            published(&r),
+            (
+                Some("Title of 00".into()),
+                Some("Fake Artist".into()),
+                secs(60)
+            )
+        );
+        let id = r.c.displayed_id().unwrap();
+        let title = Some("Title of 00".to_owned());
+        r.c.playlist
+            .set_tags(id, title.clone(), Some("Other Artist".into()), None);
+        r.c.update(0.0);
+        assert_eq!(
+            published(&r),
+            (title.clone(), Some("Other Artist".into()), secs(60))
+        );
+        push_event(&r, PlayerEvent::FormatChanged(info(true, Some(90))));
+        r.c.update(0.0);
+        assert_eq!(published(&r).2, secs(90));
+        // Starting the same track over puts the position back to its start.
+        r.c.seek_fraction(0.5);
+        assert_ne!(r.media.lock().unwrap().position, Some(Duration::ZERO));
+        r.c.play();
+        push_event(&r, PlayerEvent::Started(info(true, Some(90))));
+        r.c.update(0.0);
+        assert_eq!(r.media.lock().unwrap().position, Some(Duration::ZERO));
+    }
+
+    #[test]
+    fn a_playlist_that_cannot_be_read_does_not_cost_the_old_one() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = with_tracks(3);
+        r.c.replace_playlist(&[dir.path().join("gone.m3u")]);
+        assert_eq!(r.c.playlist().len(), 3);
+        assert!(r.c.title_text().contains("Cannot load playlist"));
+        let empty = dir.path().join("empty.m3u");
+        std::fs::write(&empty, "#EXTM3U\n").unwrap();
+        r.c.replace_playlist(&[empty]);
+        assert_eq!(r.c.playlist().len(), 3);
+        assert!(r.c.title_text().contains("Nothing to load"));
+        let good = dir.path().join("good.m3u");
+        std::fs::write(&good, "new.mp3\n").unwrap();
+        r.c.replace_playlist(&[good, dir.path().join("gone.pls")]);
+        assert_eq!(r.c.playlist().len(), 1);
+        assert!(r.c.title_text().contains("Cannot load playlist"));
+
+        // Adding says what went wrong too, instead of "Added 0 item(s)".
+        r.c.add_paths_and_report(&[dir.path().join("gone.m3u")], "item(s)");
+        assert!(r.c.title_text().contains("Cannot load playlist"));
+        r.c.add_paths_and_report(&[dir.path().join("empty.m3u")], "item(s)");
+        assert!(r.c.title_text().contains("Added 0 item(s)"));
+    }
+
+    #[test]
+    fn a_playlist_saved_without_an_extension_can_be_loaded_again() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut r = with_tracks(2);
+        r.c.save_playlist_as(&dir.path().join("mix v1.0"));
+        assert!(r.c.title_text().contains("Playlist saved"));
+        let saved = dir.path().join("mix v1.0.m3u");
+        r.c.replace_playlist(std::slice::from_ref(&saved));
+        assert_eq!(r.c.playlist().len(), 2);
+        // The dialog did not ask about replacing that file: don't.
+        std::fs::write(&saved, "precious").unwrap();
+        r.c.save_playlist_as(&dir.path().join("mix v1.0"));
+        assert!(r.c.title_text().contains("already exists"));
+        assert_eq!(std::fs::read_to_string(&saved).unwrap(), "precious");
+        // It did if the name was typed in full.
+        r.c.save_playlist_as(&saved);
+        assert!(r.c.title_text().contains("Playlist saved"));
+        r.c.save_playlist_as(&dir.path().join("gone").join("x.pls"));
+        assert!(r.c.title_text().contains("Cannot save playlist"));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn command_line_arguments_need_not_be_utf8() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join(OsStr::from_bytes(b"caf\xe9.mp3"));
+        std::fs::write(&song, b"").unwrap();
+        let mut r = rig();
+        r.c.open_args(&[song.as_os_str()]);
+        assert_eq!(r.backend.lock().unwrap().plays(), [Location::File(song)]);
+    }
+
+    #[test]
+    fn command_line_arguments_take_paths_and_uris() {
+        let dir = tempfile::tempdir().unwrap();
+        let song = dir.path().join("My Song.mp3");
+        std::fs::write(&song, b"").unwrap();
+        let uri = format!("file://{}", dir.path().join("My%20Song.mp3").display());
+        let mut r = rig();
+        r.c.open_args(&[
+            uri,
+            song.to_string_lossy().into_owned(),
+            "http://radio.example/live".to_owned(),
+            dir.path()
+                .join("missing.mp3")
+                .to_string_lossy()
+                .into_owned(),
+        ]);
+        let locations: Vec<Location> =
+            r.c.playlist()
+                .entries()
+                .iter()
+                .map(|e| e.location.clone())
+                .collect();
+        assert_eq!(
+            locations,
+            [
+                Location::File(song.clone()),
+                Location::File(song.clone()),
+                Location::Url("http://radio.example/live".into()),
+            ]
+        );
+        assert_eq!(r.backend.lock().unwrap().plays(), [Location::File(song)]);
     }
 
     #[test]

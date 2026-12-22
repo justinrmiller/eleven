@@ -6,9 +6,47 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use super::{Opened, Output, Pipes, Shared};
+use crate::decoder::frames_to_duration;
+
+/// How far behind its schedule the real-time output may fall (e.g. after a system suspend)
+/// before it starts a new schedule instead of rendering in a burst to catch up.
+const MAX_LAG: Duration = Duration::from_millis(100);
+
+/// Times real-time blocks against a fixed schedule, so the time spent rendering and the
+/// overshoot of each sleep don't add up: a fixed sleep per block played about 2 % slow.
+#[derive(Debug)]
+struct Pacer {
+    start: Instant,
+    frames: u64,
+    rate: u32,
+}
+
+impl Pacer {
+    fn new(now: Instant, rate: u32) -> Self {
+        Self {
+            start: now,
+            frames: 0,
+            rate,
+        }
+    }
+
+    /// Records a block of `frames` rendered at `now`; returns how long to wait for the next.
+    fn wait_after(&mut self, frames: u64, now: Instant) -> Duration {
+        self.frames += frames;
+        let due = self.start + frames_to_duration(self.frames, self.rate);
+        if let Some(wait) = due.checked_duration_since(now) {
+            wait
+        } else {
+            if now.duration_since(due) > MAX_LAG {
+                *self = Self::new(now, self.rate);
+            }
+            Duration::ZERO
+        }
+    }
+}
 
 /// The null output; stops its thread when dropped.
 pub struct NullOutput {
@@ -40,14 +78,15 @@ impl NullOutput {
             .name("eleven-null-output".into())
             .spawn(move || {
                 let mut buf = vec![0.0f32; block_frames * 2];
-                let pause = if realtime {
-                    Duration::from_millis(10)
-                } else {
-                    Duration::from_micros(100)
-                };
+                let mut pacer = Pacer::new(Instant::now(), sample_rate);
                 while !stop_flag.load(Ordering::Relaxed) {
                     renderer.render(&mut buf, 2);
-                    std::thread::sleep(pause);
+                    let wait = if realtime {
+                        pacer.wait_after(block_frames as u64, Instant::now())
+                    } else {
+                        Duration::from_micros(100)
+                    };
+                    std::thread::sleep(wait);
                 }
             })
             .ok();
@@ -97,13 +136,35 @@ mod tests {
         for _ in 0..1_000 {
             producer.push(0.25).unwrap();
         }
-        let deadline = std::time::Instant::now() + Duration::from_secs(5);
-        while shared.frames_played() < 500 && std::time::Instant::now() < deadline {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while shared.frames_played() < 500 && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(1));
         }
         assert_eq!(shared.frames_played(), 500);
         assert!(vis.pop().is_ok());
         drop(out);
+    }
+
+    #[test]
+    fn realtime_pacing_does_not_accumulate_sleep_overshoot() {
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut pacer = Pacer::new(t0, 1_000);
+        // Each 10-frame block lasts 10 ms. Every sleep overshoots by 1 ms, yet each block is
+        // still due on the 10 ms grid.
+        let mut now = t0;
+        for block in 1..=100u32 {
+            let wait = pacer.wait_after(10, now);
+            assert_eq!(now + wait, t0 + ms(10) * block, "block {block}");
+            now += wait + ms(1);
+        }
+        // Behind schedule but within MAX_LAG: no wait, so it catches up.
+        let due = t0 + ms(1_010);
+        assert_eq!(pacer.wait_after(10, due + ms(50)), Duration::ZERO);
+        // Far behind (a suspend): a new schedule starts instead of a burst of catching up.
+        let late = t0 + ms(5_000);
+        assert_eq!(pacer.wait_after(10, late), Duration::ZERO);
+        assert_eq!(pacer.wait_after(10, late), ms(10));
     }
 
     #[test]

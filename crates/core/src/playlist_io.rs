@@ -4,6 +4,7 @@ use std::fmt::Write as _;
 use std::path::Path;
 use std::time::Duration;
 
+use crate::files::write_atomically;
 use crate::playlist::Location;
 
 /// One entry read from (or to be written to) a playlist file.
@@ -243,14 +244,14 @@ pub fn load(path: &Path) -> Result<Vec<PlaylistItem>, PlaylistIoError> {
     Ok(parse(format, &text, path.parent()))
 }
 
-/// Saves a playlist file, choosing the format by extension.
+/// Saves a playlist file, choosing the format by extension. The file is replaced atomically (see
+/// [`write_atomically`]).
 ///
 /// # Errors
 /// Returns an error for unknown extensions or if the file cannot be written.
 pub fn save(path: &Path, items: &[PlaylistItem]) -> Result<(), PlaylistIoError> {
     let format = format_for(path)?;
-    std::fs::write(path, write(format, items))?;
-    Ok(())
+    Ok(write_atomically(path, &write(format, items))?)
 }
 
 #[cfg(test)]
@@ -406,6 +407,91 @@ mod tests {
         let missing = dir.path().join("missing.m3u");
         let err = load(&missing).unwrap_err();
         assert!(err.to_string().contains("I/O"));
+    }
+
+    /// The files in `dir`, by name.
+    fn names(dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn saving_replaces_the_file_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("list.m3u");
+        std::fs::write(&path, "#EXTM3U\n/old/entry.mp3\n").unwrap();
+        let items = vec![PlaylistItem::new(file("/music/new.flac"))];
+        save(&path, &items).unwrap();
+        assert_eq!(load(&path).unwrap(), items);
+        assert_eq!(
+            names(dir.path()),
+            ["list.m3u"],
+            "no temporary file is left behind"
+        );
+
+        // A failed save reports the error, leaves no temporary file and keeps the old file.
+        let missing_dir = dir.path().join("gone").join("list.m3u");
+        assert!(matches!(
+            save(&missing_dir, &items),
+            Err(PlaylistIoError::Io(_))
+        ));
+        assert_eq!(names(dir.path()), ["list.m3u"]);
+        assert_eq!(load(&path).unwrap(), items);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn unusual_paths_are_saved_and_loaded() {
+        use std::os::unix::ffi::OsStrExt;
+        let dir = tempfile::tempdir().unwrap();
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/caf\xe9.mp3"));
+        let items = vec![
+            PlaylistItem::new(Location::File(odd)),
+            PlaylistItem::new(file("/music/plain.mp3")),
+            // Valid text, but not on a line of its own.
+            PlaylistItem::new(file("/music/two\nlines.mp3")),
+            PlaylistItem::new(file("/music/trailing space.mp3 ")),
+        ];
+        for name in ["list.m3u", "list.pls"] {
+            let path = dir.path().join(name);
+            save(&path, &items).unwrap();
+            assert_eq!(load(&path).unwrap(), items, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_replaces_the_file_and_keeps_symlinks_and_permissions() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.m3u");
+        std::fs::write(&real, "#EXTM3U\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.path().join("link.m3u");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        // A reader that opened the file before the save keeps seeing the old playlist: the
+        // new one is a different file renamed into place, not the old one rewritten.
+        let mut before = std::fs::File::open(&real).unwrap();
+        let items = vec![PlaylistItem::new(file("/music/a.mp3"))];
+        save(&link, &items).unwrap();
+        let mut old = String::new();
+        std::io::Read::read_to_string(&mut before, &mut old).unwrap();
+        assert_eq!(old, "#EXTM3U\n");
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(load(&real).unwrap(), items);
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o640);
+        assert_eq!(names(dir.path()), ["link.m3u", "real.m3u"]);
     }
 
     fn item_strategy() -> impl Strategy<Value = PlaylistItem> {
