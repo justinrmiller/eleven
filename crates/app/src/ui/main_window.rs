@@ -1,8 +1,8 @@
 //! The main section: title bar, clock, visualiser, title display, sliders and transport.
 
 use egui::{
-    Id, PointerButton, Pos2, Rect, RectAlign, Response, Sense, SetOpenCommand, Stroke, Ui,
-    ViewportCommand, pos2, vec2,
+    Context, Id, PointerButton, Popup, Pos2, Rect, RectAlign, Response, Sense, SetOpenCommand,
+    Stroke, Ui, ViewportCommand, pos2, vec2,
 };
 use eleven_core::format::{balance_tooltip, format_duration, kbps_text, khz_text};
 use eleven_core::{PlaybackState, VisMode};
@@ -19,6 +19,8 @@ pub const TITLE_CHARS: usize = 31;
 
 /// Width of the main menu.
 const MENU_WIDTH: f32 = 113.0;
+/// Its height. The other menus are shorter, or scroll.
+const MENU_HEIGHT: f32 = 270.0;
 /// Width of its widest submenu (Visualization), with the gap between the two.
 const SUBMENU_WIDTH: f32 = 141.0;
 
@@ -48,11 +50,11 @@ fn context_menu(
     ctl: &mut Controller,
     actions: &mut Vec<Action>,
 ) {
-    let mut menu = egui::Popup::context_menu(background);
+    let mut menu = Popup::context_menu(background);
     // `rect_contains_pointer` is false where another popup or a dialog covers the section.
     let clicked = background.secondary_clicked()
         || ui.input(|i| i.pointer.secondary_clicked()) && ui.rect_contains_pointer(section);
-    let place = menu.get_id().with("place");
+    let place = menu_place();
     if clicked && let Some(pointer) = ui.ctx().pointer_interact_pos() {
         let x = section.left() + menu_left(pointer.x - section.left());
         ui.data_mut(|d| d.insert_temp(place, pos2(x, pointer.y)));
@@ -63,7 +65,45 @@ fn context_menu(
             .at_position(place)
             .align_alternatives(&[RectAlign::TOP_START]);
     }
-    menu.show(|ui| main_menu(ui, ctl, actions));
+    if menu.show(|ui| main_menu(ui, ctl, actions)).is_none() {
+        ui.data_mut(|d| d.remove::<Pos2>(place));
+    }
+}
+
+/// Where the top left of the main menu is while it is open after a right-click.
+fn menu_place() -> Id {
+    Id::unique("menu_place")
+}
+
+/// Window height that an open menu needs, for a player of height `player`.
+pub fn menu_bottom(ctx: &Context, player: f32, framed: bool) -> f32 {
+    if !Popup::is_any_open(ctx) {
+        return 0.0;
+    }
+    // From the click down, so that the pointer isn't on an entry already, or below the button
+    // that opened it.
+    let from_click = ctx
+        .data(|d| d.get_temp::<Pos2>(menu_place()))
+        .map(|place| place.y + MENU_HEIGHT);
+    if player < MENU_HEIGHT {
+        return from_click.unwrap_or(l::clutter_buttons(Pos2::ZERO)[0].bottom() + MENU_HEIGHT);
+    }
+    // A player with room for the menu grows only where that can't be seen, and not past the end
+    // of the screen: there, the menu moves up instead.
+    from_click
+        .filter(|&bottom| !framed && fits_the_screen(ctx, bottom))
+        .unwrap_or(0.0)
+}
+
+/// Whether a window of this height is known to end above the bottom of the screen.
+fn fits_the_screen(ctx: &Context, height: f32) -> bool {
+    ctx.input(|i| {
+        let window = i.viewport();
+        window
+            .outer_rect
+            .zip(window.monitor_size)
+            .is_some_and(|(rect, screen)| rect.top() + height <= screen.y)
+    })
 }
 
 /// Where the left edge of the main menu goes for a right-click at `x`: under the pointer, and
@@ -238,7 +278,7 @@ pub fn show(
         clutter.push(r);
     }
     look.clutterbar(&painter, origin, lit);
-    egui::Popup::menu(&clutter[0]).show(|ui| main_menu(ui, ctl, &mut actions));
+    Popup::menu(&clutter[0]).show(|ui| main_menu(ui, ctl, &mut actions));
     for (r, action) in clutter.iter().skip(1).zip([
         Action::ToggleAlwaysOnTop,
         Action::FileInfo,
@@ -438,7 +478,7 @@ fn title_buttons(
         TitleButton::Menu,
         widgets::pressed(&menu),
     );
-    egui::Popup::menu(&menu).show(|ui| main_menu(ui, ctl, actions));
+    Popup::menu(&menu).show(|ui| main_menu(ui, ctl, actions));
     for (rect, which, label, action) in [
         (
             l::minimize(origin),

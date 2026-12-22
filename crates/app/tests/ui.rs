@@ -165,6 +165,19 @@ impl Rig {
         rect.min + rect.size() * vec2(x, y)
     }
 
+    /// Puts the window at a height on a 1000-point screen, or nowhere known.
+    fn place_window(&mut self, top: Option<f32>) {
+        let size = self.harness.ctx.content_rect().size();
+        let window = self
+            .harness
+            .input_mut()
+            .viewports
+            .entry(egui::ViewportId::ROOT);
+        let window = window.or_default();
+        window.monitor_size = Some(vec2(1500.0, 1000.0));
+        window.outer_rect = top.map(|y| egui::Rect::from_min_size(Pos2::new(50.0, y), size));
+    }
+
     /// Runs one frame and returns the commands it sent to the window.
     fn window_commands(&mut self) -> Vec<egui::ViewportCommand> {
         self.harness.step();
@@ -1136,16 +1149,19 @@ fn right_click_opens_the_menu_over_any_control() {
     assert!(r.exists("About eleven"), "shaded");
 }
 
+/// A player with only the given sections.
+fn small_player(shaded: bool, equalizer: bool, playlist: bool) -> Config {
+    Config {
+        shaded,
+        show_equalizer: equalizer,
+        show_playlist: playlist,
+        ..Config::default()
+    }
+}
+
 #[test]
 fn the_window_grows_while_a_menu_or_dialog_is_open() {
     use egui::ViewportCommand::InnerSize;
-    let config = Config {
-        shaded: true,
-        show_equalizer: false,
-        show_playlist: false,
-        ..Config::default()
-    };
-    let mut r = rig_with(config, 1, FakeChooser::default(), None);
     let height = |r: &mut Rig| {
         let mut height = None;
         for _ in 0..4 {
@@ -1157,15 +1173,140 @@ fn the_window_grows_while_a_menu_or_dialog_is_open() {
         }
         height
     };
-    let grown = Some(eleven_app::ui::OVERLAY_HEIGHT);
+    let mut r = rig_with(
+        small_player(true, false, false),
+        1,
+        FakeChooser::default(),
+        None,
+    );
+    // Shaded, there is only the title bar's button.
     r.harness.get_by_label("Menu").click();
-    assert_eq!(height(&mut r), grown);
+    assert_eq!(height(&mut r), Some(303.0));
     r.harness.key_press(Key::Escape);
     assert_eq!(height(&mut r), Some(14.0));
     r.harness.key_press(Key::J);
-    assert_eq!(height(&mut r), grown);
+    assert_eq!(height(&mut r), Some(320.0));
     r.harness.key_press(Key::Escape);
     assert_eq!(height(&mut r), Some(14.0));
+
+    // Not where the player has room for the menu.
+    let config = small_player(false, false, true);
+    let mut r = rig_with(config, 1, FakeChooser::default(), None);
+    r.harness.get_by_label("Menu").click();
+    assert_eq!(height(&mut r), None);
+    assert_eq!(r.menus().len(), 1);
+    r.harness.key_press(Key::Escape);
+    height(&mut r);
+    // From the click down if that is see-through, and on the screen.
+    for (framed, y, top, grown) in [
+        (false, 10.0, Some(0.0), None),
+        (false, 100.0, Some(0.0), Some(370.0)),
+        (false, 100.0, Some(700.0), None),
+        (false, 100.0, None, None),
+        (true, 100.0, Some(0.0), None),
+    ] {
+        r.app_mut().controller.config_mut().decorations = framed;
+        r.place_window(top);
+        r.point(Pos2::new(100.0, y));
+        for pressed in [true, false] {
+            r.button(Pos2::new(100.0, y), PointerButton::Secondary, pressed);
+        }
+        assert_eq!(height(&mut r), grown, "{framed} {y} {top:?}");
+        assert!(!r.menus().is_empty());
+        r.harness.key_press(Key::Escape);
+        height(&mut r);
+    }
+}
+
+/// Whether something other than a shadow is drawn at `pos`.
+fn is_painted(r: &Rig, pos: Pos2) -> bool {
+    fn paints(shape: &egui::Shape, pos: Pos2) -> bool {
+        match shape {
+            egui::Shape::Vec(shapes) => shapes.iter().any(|s| paints(s, pos)),
+            egui::Shape::Rect(rect) => {
+                let filled = rect.fill != egui::Color32::TRANSPARENT && rect.blur_width == 0.0;
+                filled && rect.rect.contains(pos)
+            }
+            _ => false,
+        }
+    }
+    let shapes = &r.harness.output().shapes;
+    shapes
+        .iter()
+        .any(|s| s.clip_rect.contains(pos) && paints(&s.shape, pos))
+}
+
+#[test]
+fn the_window_is_see_through_around_menus_and_dialogs() {
+    use eframe::App as _;
+    let visuals = egui::Visuals::dark();
+    let mut r = rig_with(
+        small_player(true, false, false),
+        1,
+        FakeChooser::default(),
+        None,
+    );
+    r.harness.set_size(vec2(275.0, 284.0));
+    let (player, below) = (Pos2::new(3.0, 12.0), Pos2::new(20.0, 200.0));
+    r.right_click(Pos2::new(200.0, 7.0));
+    r.harness.run_steps(2);
+    let menu = r.menus()[0].center();
+    assert!(is_painted(&r, player) && is_painted(&r, menu));
+    assert!(!is_painted(&r, below));
+    assert_eq!(r.app().clear_color(&visuals), [0.0; 4]);
+    r.key(Key::Escape);
+    // Modal dialogs darken the player, and nothing else.
+    r.key(Key::J);
+    r.harness.run_steps(4);
+    assert!(is_painted(&r, player));
+    assert!(!is_painted(&r, Pos2::new(3.0, 280.0)));
+    let dialog = r.harness.get_by_label("Jump to file").rect();
+    assert!((14.0..50.0).contains(&dialog.top()), "{dialog:?}");
+    r.key(Key::Escape);
+
+    // A system window frame has a background.
+    r.app_mut().controller.config_mut().decorations = true;
+    r.right_click(Pos2::new(200.0, 7.0));
+    r.harness.run_steps(2);
+    assert!(is_painted(&r, below));
+    assert_eq!(r.app().clear_color(&visuals), [0.0, 0.0, 0.0, 1.0]);
+}
+
+#[test]
+fn the_window_is_opaque_unless_it_has_grown() {
+    use egui::ViewportCommand::{InnerSize, Transparent};
+    // What the window is told, in order: its height, and whether it is see-through.
+    let told = |r: &mut Rig| -> Vec<String> {
+        let commands: Vec<_> = (0..4).flat_map(|_| r.window_commands()).collect();
+        let told = commands.iter().filter_map(|c| match c {
+            InnerSize(size) => Some(size.y.to_string()),
+            Transparent(on) => Some(on.to_string()),
+            _ => None,
+        });
+        told.collect()
+    };
+    let config = small_player(true, false, false);
+    let mut r = rig_with(config, 1, FakeChooser::default(), None);
+    told(&mut r);
+    r.harness.key_press(Key::J);
+    assert_eq!(told(&mut r), ["true", "320"]);
+    r.harness.key_press(Key::Escape);
+    assert_eq!(told(&mut r), ["14", "false"]);
+    // Never inside a system window frame.
+    r.app_mut().controller.config_mut().decorations = true;
+    r.harness.key_press(Key::J);
+    assert_eq!(told(&mut r), ["320"]);
+}
+
+#[test]
+fn menus_close_when_the_window_loses_focus() {
+    let mut r = rig(0);
+    r.right_click(Pos2::new(100.0, 60.0));
+    r.point_at_entry("Playback");
+    assert_eq!(r.menus().len(), 2);
+    r.harness.event(Event::WindowFocused(false));
+    r.harness.run_steps(3);
+    assert!(r.menus().is_empty());
 }
 
 #[test]
@@ -1235,35 +1376,34 @@ fn check_submenus(r: &mut Rig, open: impl Fn(&mut Rig)) {
 
 #[test]
 fn submenus_open_beside_the_main_menu() {
-    // The window as it is with every section, and with the main one alone or shaded (it grows
-    // for menus).
-    let small = eleven_app::ui::OVERLAY_HEIGHT;
-    for (sections, shaded, height) in [
-        (true, false, 400.0),
-        (false, false, small),
-        (false, true, small),
+    for (shaded, equalizer, playlist, player) in [
+        (false, true, true, 398.0_f32),
+        (false, false, true, 282.0),
+        (false, true, false, 232.0),
+        (false, false, false, 116.0),
+        (true, false, false, 14.0),
     ] {
-        let config = Config {
-            show_equalizer: sections,
-            show_playlist: sections,
-            shaded,
-            ..Config::default()
-        };
+        let config = small_player(shaded, equalizer, playlist);
         let mut r = rig_with(config, 0, FakeChooser::default(), None);
-        r.harness.set_size(vec2(275.0, height));
+        // As the window grows.
+        let height = |y: f32| vec2(275.0, player.max(y + 270.0));
         let ys: &[u8] = if shaded { &[7] } else { &[7, 60, 113] };
         for x in (4_u8..=255).step_by(15) {
             for y in ys {
                 let click = Pos2::new(x.into(), (*y).into());
+                r.harness.set_size(height(click.y));
                 check_submenus(&mut r, |r| {
                     r.right_click(click);
-                    // It opens where the click was, give or take the space between the two
-                    // places where submenus fit.
+                    // It hangs from the click, give or take the space between the two places
+                    // where submenus fit.
                     let menu = r.menus()[0];
                     assert!(menu.distance_to_pos(click) < 10.0, "{click:?}: {menu:?}");
+                    assert!((menu.top() - click.y).abs() < 1.0, "{click:?}: {menu:?}");
                 });
             }
         }
+        let grown = if player < 270.0 { 303.0 } else { player };
+        r.harness.set_size(vec2(275.0, grown));
         check_submenus(&mut r, |r| r.click("Menu"));
         if !shaded {
             check_submenus(&mut r, |r| r.click("Options (O)"));

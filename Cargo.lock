@@ -1240,6 +1240,7 @@ dependencies = [
  "rfd",
  "souvlaki",
  "tempfile",
+ "winit",
 ]
 
 [[package]]

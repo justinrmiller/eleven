@@ -3,8 +3,10 @@
 
 use std::path::{MAIN_SEPARATOR, Path};
 
-use egui::{Context, Id, Key, Modal, RichText, ScrollArea, TextEdit, TextWrapMode, Window};
-use egui::{Ui, ViewportBuilder, ViewportClass, ViewportId};
+use egui::{
+    Align2, Color32, Context, Id, Key, Modal, RichText, ScrollArea, TextEdit, TextWrapMode, Window,
+};
+use egui::{Ui, ViewportBuilder, ViewportClass, ViewportId, vec2};
 use eleven_core::format::{format_optional_duration, playlist_time_text};
 
 use super::UiState;
@@ -69,7 +71,7 @@ fn jump(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
     // Bring the highlight into view when it moves, and otherwise leave the wheel alone.
     let mut reveal = up || down;
     let mut chosen = None;
-    let modal = Modal::new(Id::unique("jump_dialog")).show(ctx, |ui| {
+    let modal = modal("jump_dialog").show(ctx, |ui| {
         ui.set_width(240.0);
         ui.heading("Jump to file");
         let edit = ui.add(
@@ -137,7 +139,7 @@ fn location(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
     // Read Enter before the text field: it surrenders focus on Enter, and requesting focus
     // again below would hide that from `lost_focus`.
     let mut done = ctx.input(|i| i.key_pressed(Key::Enter)).then_some(true);
-    let modal = Modal::new(Id::unique("location_dialog")).show(ctx, |ui| {
+    let modal = modal("location_dialog").show(ctx, |ui| {
         ui.set_width(240.0);
         ui.heading("Open location");
         ui.label("Stream URL (http/https) or file path:");
@@ -174,7 +176,7 @@ fn preset_name(ctx: &Context, ctl: &mut Controller, st: &mut UiState) {
         return;
     };
     let mut done = ctx.input(|i| i.key_pressed(Key::Enter)).then_some(true);
-    let modal = Modal::new(Id::unique("preset_dialog")).show(ctx, |ui| {
+    let modal = modal("preset_dialog").show(ctx, |ui| {
         ui.set_width(220.0);
         ui.heading("Save preset");
         let edit = ui.add(
@@ -267,10 +269,31 @@ pub fn modal_open(st: &UiState) -> bool {
     st.jump.is_some() || st.location.is_some() || st.preset_name.is_some()
 }
 
-/// Whether any dialog that is drawn inside the player's window is open.
+/// Window height that the open dialogs need, 0 if there are none.
 #[must_use]
-pub fn any_open(st: &UiState) -> bool {
-    modal_open(st) || st.show_prefs || st.show_about || st.info.is_some()
+pub fn height(st: &UiState) -> f32 {
+    [
+        (st.jump.is_some(), 320.0),
+        (st.location.is_some(), 136.0),
+        (st.preset_name.is_some(), 118.0),
+        (st.show_prefs, 290.0),
+        (st.info.is_some(), 360.0),
+        (st.show_about, 360.0),
+    ]
+    .into_iter()
+    .filter_map(|(open, height)| open.then_some(height))
+    .fold(0.0, f32::max)
+}
+
+/// A modal dialog, just below the title bar: in the middle of the window it would be far from a
+/// shaded player. Without egui's backdrop, which would also darken what is see-through: the app
+/// darkens the player itself.
+fn modal(id: &str) -> Modal {
+    let id = Id::unique(id);
+    let area = Modal::default_area(id).anchor(Align2::CENTER_TOP, vec2(0.0, 20.0));
+    Modal::new(id)
+        .area(area)
+        .backdrop_color(Color32::TRANSPARENT)
 }
 
 /// Identifies the skin browser's window.
@@ -291,6 +314,8 @@ fn skins(ctx: &Context, ctl: &Controller, st: &mut UiState, actions: &mut Vec<Ac
     }
     let mut builder = ViewportBuilder::default()
         .with_title("Skins")
+        // Unlike the player.
+        .with_transparent(false)
         .with_inner_size([250.0, 300.0])
         .with_min_inner_size([200.0, 170.0]);
     if let Some(pos) = st.skins_window_pos {
@@ -301,6 +326,10 @@ fn skins(ctx: &Context, ctl: &Controller, st: &mut UiState, actions: &mut Vec<Ac
         if class == ViewportClass::EmbeddedWindow {
             skins_content(ui, ctl, st, actions, &mut close);
         } else {
+            // All of it: the player's window is see-through where nothing is drawn, and this one
+            // would be too.
+            let fill = ui.visuals().panel_fill;
+            ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
             egui::Frame::central_panel(ui.style())
                 .show(ui, |ui| skins_content(ui, ctl, st, actions, &mut close));
         }
@@ -343,7 +372,7 @@ fn skins_content(
             }
         });
     if let Some(err) = &st.skin_error {
-        ui.colored_label(egui::Color32::LIGHT_RED, err);
+        ui.colored_label(Color32::LIGHT_RED, err);
     }
     if let Some(hint) = &st.skins_hint {
         ui.weak(hint);

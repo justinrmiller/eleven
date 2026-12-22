@@ -20,7 +20,7 @@ pub mod widgets;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use egui::{Color32, Context, Event, Key, Popup, Ui, Vec2, ViewportCommand, WindowLevel};
+use egui::{Color32, Context, Event, Key, Popup, Rect, Ui, Vec2, ViewportCommand, WindowLevel};
 use eleven_core::{EntryId, PlaybackState};
 
 use crate::backend::{FileChooser, FileRequest};
@@ -32,10 +32,6 @@ use actions::{Action, shortcut};
 use dialogs::JumpDialog;
 use layout::{Frame, Sections};
 use look::Look;
-
-/// Least window height while a menu or dialog is open. They are drawn inside the window, which
-/// can be as small as 116 points high (14 when shaded): too small to show, say, the main menu.
-pub const OVERLAY_HEIGHT: f32 = 360.0;
 
 /// Sets egui up for the app; call it once, before the first frame.
 pub fn configure(ctx: &Context) {
@@ -97,6 +93,10 @@ pub struct UiState {
     last_size: Option<(Vec2, f32)>,
     last_on_top: Option<bool>,
     last_decorations: Option<bool>,
+    /// Whether part of the window is see-through now.
+    see_through: Option<bool>,
+    #[cfg(target_os = "macos")]
+    last_shadow: Option<bool>,
 }
 
 /// The whole application UI.
@@ -301,9 +301,21 @@ impl ElevenApp {
         }
         self.sync_window(&ctx);
 
+        if ctx.input(|i| i.events.contains(&Event::WindowFocused(false))) {
+            // As menus do elsewhere. Also, a click on a see-through part of the window can go to
+            // the window behind it.
+            Popup::close_all(&ctx);
+        }
+
         let origin = ui.max_rect().min;
         let frame = Frame::compute(origin, self.sections());
-        ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
+        let player = Rect::from_min_size(origin, frame.size());
+        if self.controller.config().decorations {
+            // Nothing is see-through inside a system window frame.
+            let fill = ui.visuals().panel_fill;
+            ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+        }
+        ui.painter().rect_filled(player, 0.0, Color32::BLACK);
 
         let look: &dyn Look = self.look.as_ref();
         let mut actions = main_window::show(
@@ -331,6 +343,10 @@ impl ElevenApp {
                 pl,
             ));
         }
+        if dialogs::modal_open(&self.state) {
+            ui.painter()
+                .rect_filled(player, 0.0, Color32::from_black_alpha(100));
+        }
         if !self.state.show_prefs {
             self.state.devices = None;
         }
@@ -339,7 +355,7 @@ impl ElevenApp {
         if !typing {
             actions.extend(self.keyboard(&ctx));
         }
-        self.drag_and_drop(&ctx, ui);
+        self.drag_and_drop(&ctx, ui, player);
         for action in actions {
             self.apply(&ctx, action);
         }
@@ -395,7 +411,7 @@ impl ElevenApp {
         })
     }
 
-    fn drag_and_drop(&mut self, ctx: &Context, ui: &Ui) {
+    fn drag_and_drop(&mut self, ctx: &Context, ui: &Ui, player: Rect) {
         self.state.drop_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -410,7 +426,7 @@ impl ElevenApp {
         }
         if self.state.drop_hover {
             ui.painter().rect_stroke(
-                ui.max_rect().shrink(1.0),
+                player.shrink(1.0),
                 0.0,
                 egui::Stroke::new(2.0, Color32::from_rgb(0x3c, 0xf0, 0x60)),
                 egui::StrokeKind::Inside,
@@ -428,9 +444,19 @@ impl ElevenApp {
             ctx.set_zoom_factor(zoom);
             return;
         }
+        // Menus and dialogs are drawn inside the window, so it grows while one is open that a
+        // small player has no room for (it can be 116 points high, or 14 when shaded). What it
+        // grows by is see-through, except inside a system window frame.
         let mut size = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
-        if Popup::is_any_open(ctx) || dialogs::any_open(&self.state) {
-            size.y = size.y.max(OVERLAY_HEIGHT);
+        let player = size.y;
+        let menu = main_window::menu_bottom(ctx, player, cfg.decorations);
+        size.y = player.max(menu).max(dialogs::height(&self.state));
+        // Until the window has shrunk again. The rest of the time it is an ordinary, opaque one.
+        let grown = size.y > player || ctx.content_rect().height() > player + 1.0;
+        let see_through = grown && !cfg.decorations;
+        if self.state.see_through != Some(see_through) {
+            ctx.send_viewport_cmd(ViewportCommand::Transparent(see_through));
+            self.state.see_through = Some(see_through);
         }
         if self.state.last_size != Some((size, zoom)) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
@@ -451,6 +477,21 @@ impl ElevenApp {
         if self.state.last_decorations != Some(cfg.decorations) {
             ctx.send_viewport_cmd(ViewportCommand::Decorations(cfg.decorations));
             self.state.last_decorations = Some(cfg.decorations);
+        }
+    }
+
+    /// Turns the window's shadow off while part of the window is see-through. macOS makes the
+    /// shadow from the window's contents, but doesn't keep it up to date: the outline of a menu
+    /// would stay after the menu has closed.
+    #[cfg(target_os = "macos")]
+    fn sync_shadow(&mut self, frame: &eframe::Frame) {
+        use winit::platform::macos::WindowExtMacOS as _;
+        let shadow = self.state.see_through == Some(false);
+        if self.state.last_shadow != Some(shadow)
+            && let Some(window) = frame.winit_window()
+        {
+            window.set_has_shadow(shadow);
+            self.state.last_shadow = Some(shadow);
         }
     }
 
@@ -579,8 +620,17 @@ impl eframe::App for ElevenApp {
         self.tick(ctx);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    #[cfg_attr(not(target_os = "macos"), expect(unused_variables))]
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
+        #[cfg(target_os = "macos")]
+        self.sync_shadow(frame);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // See-through, except inside a system window frame.
+        let alpha = f32::from(u8::from(self.controller.config().decorations));
+        [0.0, 0.0, 0.0, alpha]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

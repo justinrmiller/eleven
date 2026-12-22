@@ -73,6 +73,8 @@ fn main() -> eframe::Result {
         .with_app_id("eleven")
         .with_inner_size(size)
         .with_resizable(false)
+        // The window grows to hold menus and dialogs. Only those are to be seen, not the window.
+        .with_transparent(true)
         .with_decorations(decorations);
     match eframe::icon_data::from_png_bytes(include_bytes!("../../../packaging/icon-256.png")) {
         Ok(icon) => viewport = viewport.with_icon(icon),
