@@ -308,12 +308,6 @@ impl Engine {
             .unwrap_or_else(PoisonError::into_inner)
             .clone()
     }
-
-    /// Number of output underruns so far (diagnostics).
-    #[must_use]
-    pub fn underruns(&self) -> u64 {
-        self.shared.underruns()
-    }
 }
 
 impl Drop for Engine {

@@ -8,8 +8,8 @@ It goes to eleven.
 ## Features
 
 - **Classic layout.** Main window, 10-band equalizer and playlist editor, docked in one 275-pixel-wide window. Each section can be shown or hidden. Also double size, shade mode, always-on-top, and a custom title bar you drag to move the window.
-- **Main window.** 7-segment clock (click it to switch between elapsed and remaining), scrolling title, kbps/kHz and mono/stereo indicators, spectrum analyzer or oscilloscope (click it to cycle), seek bar, volume and balance sliders. The volume tooltip reads on a 0–11 scale. The O/A/I/D/V clutterbar opens the options menu and toggles always-on-top, file info, double size and the visualizer mode.
-- **Formats.** MP3, FLAC, Ogg Vorbis, WAV, AIFF, and AAC/ALAC in MP4/M4A, decoded by [symphonia](https://github.com/pdeljanov/Symphonia). Audio is resampled to the device rate when needed.
+- **Main window.** 7-segment clock (click it to switch between elapsed and remaining), scrolling title, kbps/kHz and mono/stereo indicators, spectrum analyzer or oscilloscope (click it to cycle), seek bar, volume and balance sliders. The O/A/I/D/V clutterbar opens the options menu and toggles always-on-top, file info, double size and the visualizer mode.
+- **Formats.** MP3, FLAC, Ogg Vorbis, WAV, AIFF, and AAC/ALAC in MP4/M4A, decoded by [symphonia](https://github.com/pdeljanov/Symphonia). Audio is resampled to the device rate when needed, and surround sound is mixed down to stereo.
 - **Internet radio.** HTTP and Icecast/Shoutcast streams, with in-stream track titles (`StreamTitle`), buffering, and stream URLs inside M3U/PLS files.
 - **Equalizer.** 10 bands (60 Hz – 16 kHz, ±12 dB) plus a preamp and a live response graph. Built-in presets, and you can save your own. **AUTO** loads a preset saved for each track (Presets → Save auto-preset).
 - **Playlist.**
@@ -21,7 +21,7 @@ It goes to eleven.
   - Shuffle and repeat.
   - Total and selected playing time.
   - Tags are read in the background.
-- **Skins.** An original built-in look, plus classic Winamp 2 / XMMS `.wsz` skins. If a skin has no equalizer or playlist artwork, those sections fall back to the built-in look. The loader also accepts common quirks: upper-case names, files in sub-folders, and short `viscolor.txt` palettes. It has been checked against five skins from the Winamp Skin Museum.
+- **Skins.** An original built-in look, plus classic Winamp 2 / XMMS `.wsz` skins. If a skin has no usable equalizer or playlist artwork, those sections fall back to the built-in look. The loader also accepts common quirks: upper-case names, files in sub-folders, and short `viscolor.txt` palettes. It has been checked against five skins from the Winamp Skin Museum.
 - **OS integration.** Media keys and "Now Playing" (MPRIS on Linux, Now Playing on macOS), native file dialogs, and keyboard shortcuts that follow XMMS.
 - **Persistence.** Settings, EQ presets, the playlist and the current track are saved between runs.
 
@@ -101,7 +101,8 @@ git tag v0.2.0 && git push origin main v0.2.0
 Mouse:
 
 - Double-click a playlist row to play it.
-- Double-click a title bar to shade the window.
+- Scroll the wheel over the playlist to scroll it.
+- Double-click the main title bar to shade the window.
 - Double-click an EQ slider to reset it.
 - Right-click the main window for the full menu.
 
@@ -151,7 +152,7 @@ make cov     # line coverage via cargo-llvm-cov, gated at 90 %
 |---|---|
 | Core logic | Unit tests, plus proptest for playlist invariants, M3U/PLS round-trips, ICY demuxing under arbitrary chunking, and the clock digits. The EQ design is checked against its analytic frequency response. |
 | Audio | Committed 1-second fixtures for every format (made by `make fixtures` with ffmpeg) cover decoding and sample-accurate seeking. The DSP output is measured against the design response. The engine runs end to end through a fast silent output. Streams are played from an in-process HTTP/Icecast server, so no network is needed. |
-| UI | egui_kittest drives the real UI headlessly: transport, shortcuts, sliders, playlist selection, double-click and menus, dialogs, presets, skins, shade/double size, drag and drop. |
+| UI | egui_kittest drives the real UI headlessly: transport, shortcuts, sliders, playlist selection, double-click and menus, dialogs, presets, skins, shade/double size, drag and drop. Random input (`tests/random_input.rs`) looks for panics and broken state. |
 
 Coverage is about 95 % of lines. Excluded from the gate are `cpal_out.rs` (needs a sound card), `media_keys.rs` (needs a D-Bus or macOS session) and `main.rs`.
 
@@ -167,5 +168,6 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu and macOS. It runs fmt, clippy an
   - Tag editing.
   - Shaped skin windows (`region.txt`).
   - Old Shoutcast v1 servers that answer with `ICY 200 OK` instead of HTTP.
+  - Playlist files behind a URL (`http://.../radio.pls`). Open the stream's own URL, or a downloaded copy of the file.
   - Windows (probably close, but untested).
 - **Fixed EQ curve.** The equalizer uses fixed-Q peaking filters, so neighbouring bands overlap, which is noticeable at 12/14/16 kHz.

@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::eq::{EqPreset, EqSettings};
+use crate::files::write_atomically;
 use crate::format::TimeMode;
 
 /// What the main-window visualiser draws.
@@ -30,6 +31,13 @@ impl VisMode {
             Self::Off => Self::Spectrum,
         }
     }
+}
+
+/// Writes a path that is valid UTF-8 and leaves out one that is not. TOML strings must be
+/// UTF-8, and serde's own `Path` serialiser fails on such a path, which would stop every
+/// setting from being saved because of one folder name in a legacy encoding.
+fn utf8_path<S: serde::Serializer>(path: &Option<PathBuf>, s: S) -> Result<S::Ok, S::Error> {
+    path.as_deref().and_then(Path::to_str).serialize(s)
 }
 
 /// All persisted settings. Unknown keys are ignored and missing keys take their defaults, so
@@ -66,8 +74,10 @@ pub struct Config {
     /// Preferred output device name; `None` uses the system default.
     pub output_device: Option<String>,
     /// Active `.wsz` skin; `None` uses the built-in look.
+    #[serde(serialize_with = "utf8_path")]
     pub skin: Option<PathBuf>,
     /// Directory the file dialogs open in.
+    #[serde(serialize_with = "utf8_path")]
     pub last_directory: Option<PathBuf>,
     /// Index of the current track in the saved playlist.
     pub current_track: Option<usize>,
@@ -163,7 +173,8 @@ impl Config {
         }
     }
 
-    /// Writes the config to `path` atomically (temp file + rename), creating parent dirs.
+    /// Writes the config to `path` atomically (see [`write_atomically`]), creating parent
+    /// dirs.
     ///
     /// # Errors
     /// Returns an error if serialisation or any file operation fails.
@@ -171,10 +182,7 @@ impl Config {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        let tmp = path.with_extension("toml.tmp");
-        std::fs::write(&tmp, self.to_toml()?)?;
-        std::fs::rename(&tmp, path)?;
-        Ok(())
+        Ok(write_atomically(path, &self.to_toml()?)?)
     }
 
     /// Clamps every numeric field into its valid range.
@@ -209,6 +217,32 @@ impl Config {
 mod tests {
     use super::*;
     use crate::eq::BANDS;
+
+    #[cfg(unix)]
+    #[test]
+    fn non_utf8_paths_do_not_stop_the_config_saving() {
+        use std::os::unix::ffi::OsStrExt;
+        let odd = PathBuf::from(std::ffi::OsStr::from_bytes(b"/music/caf\xe9"));
+        let c = Config {
+            volume: 0.3,
+            skin: Some(odd.join("skin.wsz")),
+            last_directory: Some(odd),
+            ..Config::default()
+        };
+        let back = Config::from_toml(&c.to_toml().unwrap()).unwrap();
+        assert_eq!(back.skin, None);
+        assert_eq!(back.last_directory, None);
+        assert!(
+            (back.volume - 0.3).abs() < f32::EPSILON,
+            "the other settings are saved"
+        );
+        let ok = Config {
+            last_directory: Some("/music/café".into()),
+            ..Config::default()
+        };
+        let back = Config::from_toml(&ok.to_toml().unwrap()).unwrap();
+        assert_eq!(back.last_directory, ok.last_directory);
+    }
 
     #[test]
     fn defaults_round_trip() {
@@ -298,7 +332,8 @@ mod tests {
         };
         c.save(&path).unwrap();
         assert_eq!(Config::load(&path).unwrap(), c);
-        assert!(!path.with_extension("toml.tmp").exists());
+        let files = std::fs::read_dir(path.parent().unwrap()).unwrap().count();
+        assert_eq!(files, 1, "no temporary file is left behind");
         std::fs::write(&path, "volume = [").unwrap();
         let err = Config::load(&path).unwrap_err();
         assert!(matches!(err, ConfigError::Parse { .. }));
@@ -307,6 +342,24 @@ mod tests {
         let dir_path = dir.path().join("adir");
         std::fs::create_dir(&dir_path).unwrap();
         assert!(matches!(Config::load(&dir_path), Err(ConfigError::Io(_))));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_a_symlinked_config_file() {
+        // Dotfile managers keep the real file elsewhere and link to it.
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("dotfiles.toml");
+        std::fs::write(&real, "volume = 0.5\n").unwrap();
+        let link = dir.path().join(Config::FILE_NAME);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let c = Config {
+            volume: 0.25,
+            ..Config::default()
+        };
+        c.save(&link).unwrap();
+        assert!(link.is_symlink());
+        assert_eq!(Config::load(&real).unwrap(), c);
     }
 
     #[test]

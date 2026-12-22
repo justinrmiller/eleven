@@ -42,6 +42,8 @@ pub struct SyntheticSkin {
     pub text_files: bool,
     /// Replace this sheet's bytes with garbage.
     pub corrupt: Option<Sheet>,
+    /// Make this sheet this many pixels wide.
+    pub widen: Option<(Sheet, u32)>,
 }
 
 impl Default for SyntheticSkin {
@@ -52,12 +54,14 @@ impl Default for SyntheticSkin {
             folder: None,
             text_files: true,
             corrupt: None,
+            widen: None,
         }
     }
 }
 
-fn bmp(sheet: Sheet) -> Vec<u8> {
+fn bmp(sheet: Sheet, width: Option<u32>) -> Vec<u8> {
     let (w, h) = sheet.nominal_size();
+    let w = width.unwrap_or(w);
     let Rgb(r, g, b) = sheet_color(sheet);
     let border = image::Rgb([r / 2, g / 2, b / 2]);
     let img = image::RgbImage::from_fn(w, h, |x, y| {
@@ -104,7 +108,8 @@ impl SyntheticSkin {
             let data = if self.corrupt == Some(sheet) {
                 b"garbage".to_vec()
             } else {
-                bmp(sheet)
+                let width = self.widen.filter(|(s, _)| *s == sheet).map(|(_, w)| w);
+                bmp(sheet, width)
             };
             zip.start_file(self.name(sheet.file_name()), opts)
                 .expect("in-memory zip");

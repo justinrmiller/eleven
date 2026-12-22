@@ -20,10 +20,10 @@ pub mod widgets;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use egui::{Color32, Context, Event, Ui, Vec2, ViewportCommand, WindowLevel};
+use egui::{Color32, Context, Event, Key, Popup, Rect, Ui, Vec2, ViewportCommand, WindowLevel};
 use eleven_core::{EntryId, PlaybackState};
 
-use crate::backend::FileChooser;
+use crate::backend::{FileChooser, FileRequest};
 
 /// How often the open skin browser re-reads the skins folder, in seconds.
 pub const SKINS_RESCAN_SECS: f64 = 1.0;
@@ -32,6 +32,15 @@ use actions::{Action, shortcut};
 use dialogs::JumpDialog;
 use layout::{Frame, Sections};
 use look::Look;
+
+/// Sets egui up for the app; call it once, before the first frame.
+pub fn configure(ctx: &Context) {
+    // The menus and dialogs match the player's dark look, also when the system theme is light or
+    // changes while the app runs.
+    ctx.set_theme(egui::Theme::Dark);
+    // The only zoom is double size (see `sync_window`): Ctrl +/- would flash a wrong size.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+}
 
 /// Transient UI state (not persisted).
 #[derive(Debug, Default)]
@@ -84,6 +93,10 @@ pub struct UiState {
     last_size: Option<(Vec2, f32)>,
     last_on_top: Option<bool>,
     last_decorations: Option<bool>,
+    /// Whether part of the window is see-through now.
+    see_through: Option<bool>,
+    #[cfg(target_os = "macos")]
+    last_shadow: Option<bool>,
 }
 
 /// The whole application UI.
@@ -232,6 +245,9 @@ impl ElevenApp {
             .map_or(0.0, |t| (now - t).clamp(0.0, 0.25) as f32);
         self.last_time = Some(now);
         self.controller.update(dt);
+        if let Some((request, paths)) = self.chooser.poll() {
+            self.files_chosen(ctx, request, paths);
+        }
         self.state.blink = (self.state.blink + dt) % 1.0;
         let visible = ctx.input(|i| i.viewport().visible()).unwrap_or(true);
         let interval = match self.controller.state() {
@@ -278,14 +294,28 @@ impl ElevenApp {
     /// Draws one frame and handles input. [`ElevenApp::tick`] runs the player itself.
     pub fn show(&mut self, ui: &mut Ui) {
         let ctx = ui.ctx().clone();
+        // Before drawing: a text field gives up the keyboard as it takes Enter.
+        let typing = ctx.text_edit_focused();
         if let Some(skin) = self.state.pending_skin.take() {
             self.set_skin(&ctx, skin);
         }
         self.sync_window(&ctx);
 
+        if ctx.input(|i| i.events.contains(&Event::WindowFocused(false))) {
+            // As menus do elsewhere. Also, a click on a see-through part of the window can go to
+            // the window behind it.
+            Popup::close_all(&ctx);
+        }
+
         let origin = ui.max_rect().min;
         let frame = Frame::compute(origin, self.sections());
-        ui.painter().rect_filled(ui.max_rect(), 0.0, Color32::BLACK);
+        let player = Rect::from_min_size(origin, frame.size());
+        if self.controller.config().decorations {
+            // Nothing is see-through inside a system window frame.
+            let fill = ui.visuals().panel_fill;
+            ui.painter().rect_filled(ui.max_rect(), 0.0, fill);
+        }
+        ui.painter().rect_filled(player, 0.0, Color32::BLACK);
 
         let look: &dyn Look = self.look.as_ref();
         let mut actions = main_window::show(
@@ -313,13 +343,19 @@ impl ElevenApp {
                 pl,
             ));
         }
+        if dialogs::modal_open(&self.state) {
+            ui.painter()
+                .rect_filled(player, 0.0, Color32::from_black_alpha(100));
+        }
         if !self.state.show_prefs {
             self.state.devices = None;
         }
         self.refresh_skin_list(&ctx);
         actions.extend(dialogs::show(&ctx, &mut self.controller, &mut self.state));
-        actions.extend(self.keyboard(&ctx));
-        self.drag_and_drop(&ctx, ui);
+        if !typing {
+            actions.extend(self.keyboard(&ctx));
+        }
+        self.drag_and_drop(&ctx, ui, player);
         for action in actions {
             self.apply(&ctx, action);
         }
@@ -330,17 +366,24 @@ impl ElevenApp {
     }
 
     fn keyboard(&mut self, ctx: &Context) -> Vec<Action> {
-        // Text fields and modal dialogs own the keyboard.
-        if ctx.egui_wants_keyboard_input()
+        // Text fields and modal dialogs own the keyboard. Other widgets don't: Tab can focus
+        // any button, and nothing shows that, so shortcuts would seem dead.
+        if ctx.text_edit_focused()
             || dialogs::modal_open(&self.state)
             || ctx.memory(|m| m.top_modal_layer().is_some())
         {
             return Vec::new();
         }
+        // Except Enter, which presses the focused widget.
+        let focused = ctx.memory(|m| m.focused().is_some());
+        let list_shown = self.controller.config().show_playlist;
         ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
+                    Event::Key {
+                        key: Key::Enter, ..
+                    } if focused => None,
                     Event::Key {
                         key,
                         pressed: true,
@@ -349,6 +392,10 @@ impl ElevenApp {
                         ..
                     } => {
                         let action = shortcut(*key, *modifiers)?;
+                        if action == Action::RemoveSelected && !list_shown {
+                            // Nobody can see which rows that would remove.
+                            return None;
+                        }
                         let repeatable = matches!(
                             action,
                             Action::SeekBack
@@ -364,7 +411,7 @@ impl ElevenApp {
         })
     }
 
-    fn drag_and_drop(&mut self, ctx: &Context, ui: &Ui) {
+    fn drag_and_drop(&mut self, ctx: &Context, ui: &Ui, player: Rect) {
         self.state.drop_hover = ctx.input(|i| !i.raw.hovered_files.is_empty());
         let dropped: Vec<PathBuf> = ctx.input(|i| {
             i.raw
@@ -375,12 +422,11 @@ impl ElevenApp {
                 .collect()
         });
         if !dropped.is_empty() {
-            let n = self.controller.add_paths(&dropped);
-            self.controller.show_message(&format!("Added {n} item(s)"));
+            self.controller.add_paths_and_report(&dropped, "item(s)");
         }
         if self.state.drop_hover {
             ui.painter().rect_stroke(
-                ui.max_rect().shrink(1.0),
+                player.shrink(1.0),
                 0.0,
                 egui::Stroke::new(2.0, Color32::from_rgb(0x3c, 0xf0, 0x60)),
                 egui::StrokeKind::Inside,
@@ -398,7 +444,20 @@ impl ElevenApp {
             ctx.set_zoom_factor(zoom);
             return;
         }
-        let size = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
+        // Menus and dialogs are drawn inside the window, so it grows while one is open that a
+        // small player has no room for (it can be 116 points high, or 14 when shaded). What it
+        // grows by is see-through, except inside a system window frame.
+        let mut size = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
+        let player = size.y;
+        let menu = main_window::menu_bottom(ctx, player, cfg.decorations);
+        size.y = player.max(menu).max(dialogs::height(&self.state));
+        // Until the window has shrunk again. The rest of the time it is an ordinary, opaque one.
+        let grown = size.y > player || ctx.content_rect().height() > player + 1.0;
+        let see_through = grown && !cfg.decorations;
+        if self.state.see_through != Some(see_through) {
+            ctx.send_viewport_cmd(ViewportCommand::Transparent(see_through));
+            self.state.see_through = Some(see_through);
+        }
         if self.state.last_size != Some((size, zoom)) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
@@ -421,8 +480,52 @@ impl ElevenApp {
         }
     }
 
-    fn start_dir(&self) -> Option<PathBuf> {
-        self.controller.config().last_directory.clone()
+    /// Turns the window's shadow off while part of the window is see-through. macOS makes the
+    /// shadow from the window's contents, but doesn't keep it up to date: the outline of a menu
+    /// would stay after the menu has closed.
+    #[cfg(target_os = "macos")]
+    fn sync_shadow(&mut self, frame: &eframe::Frame) {
+        use winit::platform::macos::WindowExtMacOS as _;
+        let shadow = self.state.see_through == Some(false);
+        if self.state.last_shadow != Some(shadow)
+            && let Some(window) = frame.winit_window()
+        {
+            window.set_has_shadow(shadow);
+            self.state.last_shadow = Some(shadow);
+        }
+    }
+
+    /// Opens a file dialog; [`ElevenApp::files_chosen`] is called with the answer.
+    fn ask_for_files(&mut self, request: FileRequest) {
+        let start = match request {
+            FileRequest::LoadSkin => self.skins_dir.clone(),
+            _ => self.controller.config().last_directory.clone(),
+        };
+        if !self.chooser.open(request, start.as_deref()) {
+            self.controller
+                .show_message("Another file dialog is still open");
+        }
+    }
+
+    /// Acts on the answer to a file dialog (no paths if it was cancelled).
+    fn files_chosen(&mut self, ctx: &Context, request: FileRequest, paths: Vec<PathBuf>) {
+        let c = &mut self.controller;
+        let Some(first) = paths.first() else {
+            return;
+        };
+        match request {
+            FileRequest::AddFiles => {
+                let was_empty = c.playlist().is_empty();
+                c.add_paths(&paths);
+                if was_empty && !c.is_active() {
+                    c.play();
+                }
+            }
+            FileRequest::AddFolder => c.add_paths_and_report(&paths, "file(s)"),
+            FileRequest::LoadPlaylist => c.replace_playlist(&paths),
+            FileRequest::SavePlaylist => c.save_playlist_as(first),
+            FileRequest::LoadSkin => self.set_skin(ctx, paths.into_iter().next()),
+        }
     }
 
     fn first_selected(&self) -> Option<usize> {
@@ -473,57 +576,25 @@ impl ElevenApp {
                         .map(|r| r.right_top() + Vec2::new(8.0, 0.0));
                 }
                 self.state.show_skins = true;
+                // It may be open already: minimized, or behind other windows.
+                for command in [ViewportCommand::Minimized(false), ViewportCommand::Focus] {
+                    ctx.send_viewport_cmd_to(dialogs::skins_viewport(), command);
+                }
             }
             Action::About => self.state.show_about = true,
             Action::FileInfo => {
                 // By id: the window keeps showing this entry when the list is reordered.
-                let playlist = self.controller.playlist();
                 self.state.info = self
                     .first_selected()
-                    .and_then(|i| playlist.get(i))
-                    .or_else(|| playlist.current())
-                    .map(eleven_core::Entry::id);
+                    .and_then(|i| self.controller.playlist().get(i))
+                    .map(eleven_core::Entry::id)
+                    .or_else(|| self.controller.displayed_id());
             }
-            Action::AddFiles => {
-                let start = self.start_dir();
-                if let Some(files) = self.chooser.pick_files(start.as_deref()) {
-                    let was_empty = self.controller.playlist().is_empty();
-                    self.controller.add_paths(&files);
-                    if was_empty && self.controller.state() == PlaybackState::Stopped {
-                        self.controller.play();
-                    }
-                }
-            }
-            Action::AddFolder => {
-                let start = self.start_dir();
-                if let Some(dir) = self.chooser.pick_folder(start.as_deref()) {
-                    let n = self.controller.add_paths(&[dir]);
-                    self.controller.show_message(&format!("Added {n} file(s)"));
-                }
-            }
-            Action::LoadPlaylist => {
-                let start = self.start_dir();
-                if let Some(files) = self.chooser.pick_files(start.as_deref()) {
-                    self.controller.playlist_mut().clear();
-                    self.controller.add_paths(&files);
-                }
-            }
-            Action::SavePlaylist => {
-                let start = self.start_dir();
-                if let Some(path) = self.chooser.save_playlist(start.as_deref()) {
-                    let msg = match self.controller.save_playlist(&path) {
-                        Ok(()) => "Playlist saved".to_owned(),
-                        Err(e) => format!("Cannot save playlist: {e}"),
-                    };
-                    self.controller.show_message(&msg);
-                }
-            }
-            Action::LoadSkin => {
-                let start = self.skins_dir.clone();
-                if let Some(path) = self.chooser.pick_skin(start.as_deref()) {
-                    self.set_skin(ctx, Some(path));
-                }
-            }
+            Action::AddFiles => self.ask_for_files(FileRequest::AddFiles),
+            Action::AddFolder => self.ask_for_files(FileRequest::AddFolder),
+            Action::LoadPlaylist => self.ask_for_files(FileRequest::LoadPlaylist),
+            Action::SavePlaylist => self.ask_for_files(FileRequest::SavePlaylist),
+            Action::LoadSkin => self.ask_for_files(FileRequest::LoadSkin),
             Action::Minimize => {
                 ctx.send_viewport_cmd(ViewportCommand::Minimized(true));
                 self.state.minimized_lost_focus = Some(false);
@@ -549,8 +620,17 @@ impl eframe::App for ElevenApp {
         self.tick(ctx);
     }
 
-    fn ui(&mut self, ui: &mut Ui, _frame: &mut eframe::Frame) {
+    #[cfg_attr(not(target_os = "macos"), expect(unused_variables))]
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
         self.show(ui);
+        #[cfg(target_os = "macos")]
+        self.sync_shadow(frame);
+    }
+
+    fn clear_color(&self, _visuals: &egui::Visuals) -> [f32; 4] {
+        // See-through, except inside a system window frame.
+        let alpha = f32::from(u8::from(self.controller.config().decorations));
+        [0.0, 0.0, 0.0, alpha]
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

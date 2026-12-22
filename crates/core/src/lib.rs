@@ -10,11 +10,13 @@
 //! * [`icy`] — Icecast/Shoutcast in-band metadata.
 //! * [`format`](mod@format) — clock, duration, marquee and indicator text.
 //! * [`config`] — persisted settings.
+//! * [`files`] — atomic file replacement.
 //! * [`state`] — playback state and engine events.
 
 pub mod analyzer;
 pub mod config;
 pub mod eq;
+pub mod files;
 pub mod format;
 pub mod icy;
 pub mod playlist;

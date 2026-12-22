@@ -73,7 +73,7 @@ pub fn show(
         &painter,
         l::close(section),
         TitleButton::Close,
-        close.is_pointer_button_down_on(),
+        widgets::pressed(&close),
     );
     if close.clicked() {
         actions.push(Action::TogglePlaylist);
@@ -85,9 +85,10 @@ pub fn show(
     let max_scroll = len.saturating_sub(rows);
     follow_current(ctl, st, rows);
 
-    // Mouse-wheel scrolling over the list.
-    let list_resp = ui.interact(list, Id::unique("pl_list"), Sense::hover());
-    if list_resp.hovered() {
+    // Mouse-wheel scrolling over the list and its scrollbar. Not a widget's `hovered`: the rows
+    // cover the list, and egui reports only the topmost widget as hovered.
+    let track = l::scrollbar(section);
+    if ui.rect_contains_pointer(list.union(track)) {
         let dy = ui.input(|i| i.smooth_scroll_delta.y);
         st.scroll_accum -= dy;
         while st.scroll_accum >= PL_ROW {
@@ -134,11 +135,8 @@ pub fn show(
         let duration = format_optional_duration(entry.duration);
         let dur_galley = clip.layout_no_wrap(duration, font.clone(), color);
         let dur_w = dur_galley.size().x;
-        clip.galley(
-            pos2(rect.right() - dur_w - 2.0, rect.top()),
-            dur_galley,
-            color,
-        );
+        let dur_y = rect.center().y - dur_galley.size().y / 2.0;
+        clip.galley(pos2(rect.right() - dur_w - 2.0, dur_y), dur_galley, color);
         let text_clip = clip.with_clip_rect(Rect::from_min_max(
             rect.min,
             pos2(rect.right() - dur_w - 6.0, rect.bottom()),
@@ -163,7 +161,11 @@ pub fn show(
                 double = Some(index);
                 ui.close();
             }
-            menu_item(ui, "File info", &mut actions, Action::FileInfo);
+            if ui.button("File info").clicked() {
+                // This row, which need not be the first selected one.
+                st.info = Some(entry.id());
+                ui.close();
+            }
             menu_item(ui, "Remove selected", &mut actions, Action::RemoveSelected);
         });
     }
@@ -176,14 +178,9 @@ pub fn show(
     }
 
     // Scrollbar.
-    let track = l::scrollbar(section);
-    let fraction = if max_scroll == 0 {
-        0.0
-    } else {
-        #[allow(clippy::cast_precision_loss)]
-        let f = st.pl_scroll as f32 / max_scroll as f32;
-        f
-    };
+    #[allow(clippy::cast_precision_loss)]
+    let fraction = |scroll: usize| scroll as f32 / max_scroll.max(1) as f32;
+    let shown = fraction(st.pl_scroll);
     let sb = widgets::slider(
         ui,
         Id::unique("pl_scroll"),
@@ -191,7 +188,9 @@ pub fn show(
         "Playlist scroll",
         widgets::Axis::Vertical,
         18.0,
-        f64::from(fraction),
+        // Bottom-up, like the value below.
+        1.0 - shown,
+        f64::from(shown),
     );
     if let Some(v) = sb.value {
         // Slider is bottom-up; the list scrolls top-down.
@@ -203,19 +202,14 @@ pub fn show(
         let target = ((1.0 - v) * max_scroll as f32).round() as usize;
         st.pl_scroll = target.min(max_scroll);
     }
-    look.scrollbar(
-        &painter,
-        track,
-        fraction,
-        sb.response.is_pointer_button_down_on(),
-    );
+    look.scrollbar(&painter, track, fraction(st.pl_scroll), sb.pressed);
 
     // Footer buttons with menus.
     let labels = ["ADD", "REM", "SEL", "MISC", "LIST"];
     let names = ["Add", "Remove", "Select", "Misc", "List"];
     for (i, rect) in l::buttons(section).into_iter().enumerate() {
         let resp = widgets::button(ui, Id::unique(("pl_btn", i)), rect, names[i]);
-        look.text_button(&painter, rect, labels[i], resp.is_pointer_button_down_on());
+        look.text_button(&painter, rect, labels[i], widgets::pressed(&resp));
         egui::Popup::menu(&resp).show(|ui| match i {
             0 => {
                 menu_item(ui, "Add files...", &mut actions, Action::AddFiles);
@@ -285,7 +279,7 @@ pub fn show(
     );
     look.lcd_text(&painter, l::time(section), &time);
     let time_resp = ui.interact(l::time(section), Id::unique("pl_time"), Sense::hover());
-    time_resp.on_hover_text("Selected / total playing time");
+    widgets::hover_text(time_resp, "Selected / total playing time");
     actions
 }
 
