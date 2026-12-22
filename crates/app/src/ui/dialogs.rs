@@ -3,7 +3,7 @@
 
 use std::path::{MAIN_SEPARATOR, Path};
 
-use egui::{Context, Id, Key, Modal, ScrollArea, TextEdit, Window};
+use egui::{Context, Id, Key, Modal, RichText, ScrollArea, TextEdit, TextWrapMode, Window};
 use egui::{Ui, ViewportBuilder, ViewportClass, ViewportId};
 use eleven_core::format::{format_optional_duration, playlist_time_text};
 
@@ -22,6 +22,15 @@ pub struct JumpDialog {
 
 /// Maximum results listed by the jump dialog.
 const MAX_RESULTS: usize = 200;
+
+/// `keys` from [`SHORTCUTS`] with the names on this platform's keyboard.
+fn platform_keys(keys: &str, mac: bool) -> String {
+    if mac {
+        keys.replace("Ctrl", "Cmd").replace("Alt", "Option")
+    } else {
+        keys.to_owned()
+    }
+}
 
 /// Shows every open dialog. Returns actions for the app to perform.
 pub fn show(ctx: &Context, ctl: &mut Controller, st: &mut UiState) -> Vec<Action> {
@@ -212,6 +221,10 @@ fn preferences(ctx: &Context, ctl: &mut Controller, st: &mut UiState, actions: &
                 )
                 .width(220.0)
                 .show_ui(ui, |ui| {
+                    // ALSA device names can be wider than the window, and often differ only at
+                    // the end: wrap them.
+                    ui.set_max_width(220.0);
+                    ui.style_mut().wrap_mode = Some(TextWrapMode::Wrap);
                     ui.selectable_value(&mut choice, None, "System default");
                     for d in devices {
                         ui.selectable_value(&mut choice, Some(d.clone()), d);
@@ -247,6 +260,12 @@ fn preferences(ctx: &Context, ctl: &mut Controller, st: &mut UiState, actions: &
 #[must_use]
 pub fn modal_open(st: &UiState) -> bool {
     st.jump.is_some() || st.location.is_some() || st.preset_name.is_some()
+}
+
+/// Whether any dialog that is drawn inside the player's window is open.
+#[must_use]
+pub fn any_open(st: &UiState) -> bool {
+    modal_open(st) || st.show_prefs || st.show_about || st.info.is_some()
 }
 
 /// The skin browser, in its own window next to the player: the built-in look, the skins
@@ -363,6 +382,8 @@ fn file_info(ctx: &Context, ctl: &Controller, st: &mut UiState) {
             egui::Grid::new("info_grid")
                 .num_columns(2)
                 .striped(true)
+                // Wrap long paths and titles instead of running out of the window.
+                .max_col_width(175.0)
                 .show(ui, |ui| {
                     ui.label("Location");
                     ui.label(entry.location.as_playlist_string());
@@ -417,13 +438,18 @@ fn about(ctx: &Context, st: &mut UiState) {
             ui.label("These go to eleven.");
             ui.separator();
             ScrollArea::vertical().max_height(200.0).show(ui, |ui| {
-                egui::Grid::new("shortcuts").num_columns(2).show(ui, |ui| {
-                    for (keys, what) in SHORTCUTS {
-                        ui.monospace(*keys);
-                        ui.label(*what);
-                        ui.end_row();
-                    }
-                });
+                // Narrow enough that both columns and the scrollbar fit in the window.
+                egui::Grid::new("shortcuts")
+                    .num_columns(2)
+                    .max_col_width(130.0)
+                    .show(ui, |ui| {
+                        let mac = ui.ctx().os().is_mac();
+                        for (keys, what) in SHORTCUTS {
+                            ui.label(RichText::new(platform_keys(keys, mac)).monospace().small());
+                            ui.label(*what);
+                            ui.end_row();
+                        }
+                    });
             });
         });
     st.show_about = open;
@@ -441,6 +467,13 @@ pub fn playlist_footer(ctl: &Controller) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn shortcuts_name_the_platforms_keys() {
+        assert_eq!(platform_keys("Ctrl+O / Ctrl+S", false), "Ctrl+O / Ctrl+S");
+        assert_eq!(platform_keys("Ctrl+O / Ctrl+S", true), "Cmd+O / Cmd+S");
+        assert_eq!(platform_keys("Alt+S", true), "Option+S");
+    }
 
     #[test]
     fn paths_under_home_use_a_tilde() {

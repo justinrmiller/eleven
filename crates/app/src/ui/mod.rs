@@ -20,7 +20,7 @@ pub mod widgets;
 use std::path::PathBuf;
 use std::time::Duration;
 
-use egui::{Color32, Context, Event, Ui, Vec2, ViewportCommand, WindowLevel};
+use egui::{Color32, Context, Event, Key, Popup, Ui, Vec2, ViewportCommand, WindowLevel};
 use eleven_core::{EntryId, PlaybackState};
 
 use crate::backend::FileChooser;
@@ -32,6 +32,19 @@ use actions::{Action, shortcut};
 use dialogs::JumpDialog;
 use layout::{Frame, Sections};
 use look::Look;
+
+/// Least window height while a menu or dialog is open. They are drawn inside the window, which
+/// can be as small as 116 points high (14 when shaded): too small to show, say, the main menu.
+pub const OVERLAY_HEIGHT: f32 = 360.0;
+
+/// Sets egui up for the app; call it once, before the first frame.
+pub fn configure(ctx: &Context) {
+    // The menus and dialogs match the player's dark look, also when the system theme is light or
+    // changes while the app runs.
+    ctx.set_theme(egui::Theme::Dark);
+    // The only zoom is double size (see `sync_window`): Ctrl +/- would flash a wrong size.
+    ctx.options_mut(|o| o.zoom_with_keyboard = false);
+}
 
 /// Transient UI state (not persisted).
 #[derive(Debug, Default)]
@@ -330,17 +343,23 @@ impl ElevenApp {
     }
 
     fn keyboard(&mut self, ctx: &Context) -> Vec<Action> {
-        // Text fields and modal dialogs own the keyboard.
-        if ctx.egui_wants_keyboard_input()
+        // Text fields and modal dialogs own the keyboard. Other widgets don't: Tab can focus
+        // any button, and nothing shows that, so shortcuts would seem dead.
+        if ctx.text_edit_focused()
             || dialogs::modal_open(&self.state)
             || ctx.memory(|m| m.top_modal_layer().is_some())
         {
             return Vec::new();
         }
+        // Except Enter, which presses the focused widget.
+        let focused = ctx.memory(|m| m.focused().is_some());
         ctx.input(|i| {
             i.events
                 .iter()
                 .filter_map(|e| match e {
+                    Event::Key {
+                        key: Key::Enter, ..
+                    } if focused => None,
                     Event::Key {
                         key,
                         pressed: true,
@@ -398,7 +417,10 @@ impl ElevenApp {
             ctx.set_zoom_factor(zoom);
             return;
         }
-        let size = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
+        let mut size = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
+        if Popup::is_any_open(ctx) || dialogs::any_open(&self.state) {
+            size.y = size.y.max(OVERLAY_HEIGHT);
+        }
         if self.state.last_size != Some((size, zoom)) {
             ctx.send_viewport_cmd(ViewportCommand::InnerSize(size));
             ctx.send_viewport_cmd(ViewportCommand::MinInnerSize(size));
@@ -477,12 +499,11 @@ impl ElevenApp {
             Action::About => self.state.show_about = true,
             Action::FileInfo => {
                 // By id: the window keeps showing this entry when the list is reordered.
-                let playlist = self.controller.playlist();
                 self.state.info = self
                     .first_selected()
-                    .and_then(|i| playlist.get(i))
-                    .or_else(|| playlist.current())
-                    .map(eleven_core::Entry::id);
+                    .and_then(|i| self.controller.playlist().get(i))
+                    .map(eleven_core::Entry::id)
+                    .or_else(|| self.controller.displayed_id());
             }
             Action::AddFiles => {
                 let start = self.start_dir();

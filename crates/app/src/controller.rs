@@ -15,8 +15,8 @@ use eleven_core::format::{ClockDisplay, Marquee, marquee_text};
 use eleven_core::playlist::{Entry, SortKey};
 use eleven_core::playlist_io::{self, PlaylistItem};
 use eleven_core::{
-    Config, Location, PlaybackState, PlayerEvent, Playlist, SelectMode, TrackInfo, VisMode,
-    is_audio_path,
+    Config, EntryId, Location, PlaybackState, PlayerEvent, Playlist, SelectMode, TrackInfo,
+    VisMode, is_audio_path,
 };
 
 use crate::backend::{Backend, MediaCommand, MediaControls, TagReader};
@@ -459,6 +459,12 @@ impl Controller {
             Some(i) => self.playlist.get(i).map(|e| (i, e)),
             None => self.playlist.get(0).map(|e| (0, e)),
         }
+    }
+
+    /// Id of the entry the title display describes.
+    #[must_use]
+    pub fn displayed_id(&self) -> Option<EntryId> {
+        self.display_entry().map(|(_, e)| e.id())
     }
 
     fn current_title(&self) -> String {

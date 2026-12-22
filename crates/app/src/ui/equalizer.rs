@@ -1,6 +1,6 @@
 //! The equaliser section: on/off, presets, response graph, preamp and ten band sliders.
 
-use egui::{Id, Pos2, Ui};
+use egui::{Id, Pos2, ScrollArea, TextWrapMode, Ui};
 use eleven_core::eq::{BAND_LABELS, BANDS, MAX_GAIN_DB};
 
 use super::UiState;
@@ -11,10 +11,13 @@ use super::main_window::drag_area;
 use super::widgets::{self, Axis};
 use crate::controller::Controller;
 
+/// Width of the presets menu. Fixed, so that the menu opens in its final place.
+const MENU_WIDTH: f32 = 200.0;
+/// Height the presets menu needs besides its list of presets.
+const MENU_REST: f32 = 145.0;
 /// Knob height of the vertical sliders.
 const KNOB: f32 = 11.0;
 
-#[cfg(test)]
 fn db_to_unit(db: f32) -> f32 {
     (db + MAX_GAIN_DB) / (2.0 * MAX_GAIN_DB)
 }
@@ -37,13 +40,22 @@ pub fn band_label(i: usize) -> String {
 
 /// The presets popup.
 fn presets_menu(ui: &mut Ui, ctl: &mut Controller, st: &mut UiState) {
+    // The window is 275 points wide and there is no limit on saved presets or the length of
+    // names: scroll the lists and shorten long names to keep the whole menu in view.
+    ui.set_width(MENU_WIDTH);
+    ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+    let height = ui.ctx().content_rect().height();
     ui.label("Load preset");
-    for preset in ctl.presets() {
-        if ui.button(&preset.name).clicked() {
-            ctl.apply_preset(&preset);
-            ui.close();
-        }
-    }
+    ScrollArea::vertical()
+        .max_height((height - MENU_REST).max(48.0))
+        .show(ui, |ui| {
+            for preset in ctl.presets() {
+                if ui.button(&preset.name).clicked() {
+                    ctl.apply_preset(&preset);
+                    ui.close();
+                }
+            }
+        });
     ui.separator();
     if ui.button("Save preset...").clicked() {
         st.preset_name = Some(String::new());
@@ -57,12 +69,18 @@ fn presets_menu(ui: &mut Ui, ctl: &mut Controller, st: &mut UiState) {
         .collect();
     if !user.is_empty() {
         ui.menu_button("Delete preset", |ui| {
-            for name in user {
-                if ui.button(&name).clicked() {
-                    ctl.delete_preset(&name);
-                    ui.close();
-                }
-            }
+            ui.set_width(MENU_WIDTH);
+            ui.style_mut().wrap_mode = Some(TextWrapMode::Truncate);
+            ScrollArea::vertical()
+                .max_height(height - 24.0)
+                .show(ui, |ui| {
+                    for name in user {
+                        if ui.button(&name).clicked() {
+                            ctl.delete_preset(&name);
+                            ui.close();
+                        }
+                    }
+                });
         });
     }
     if let Some(name) = ctl.auto_preset_name()
@@ -102,7 +120,7 @@ pub fn show(
         &painter,
         l::close(origin),
         TitleButton::Close,
-        close.is_pointer_button_down_on(),
+        widgets::pressed(&close),
     );
     if close.clicked() {
         actions.push(Action::ToggleEqualizer);
@@ -121,7 +139,7 @@ pub fn show(
         l::on(origin),
         Toggle::EqOn,
         enabled,
-        on.is_pointer_button_down_on(),
+        widgets::pressed(&on),
     );
     if on.clicked() {
         ctl.set_eq_enabled(!enabled);
@@ -140,7 +158,7 @@ pub fn show(
         l::auto(origin),
         Toggle::EqAuto,
         auto,
-        auto_resp.is_pointer_button_down_on(),
+        widgets::pressed(&auto_resp),
     );
     if auto_resp
         .on_hover_text("AUTO: load the preset saved for each track (Presets > Save auto-preset)")
@@ -156,7 +174,7 @@ pub fn show(
         &painter,
         l::presets(origin),
         "PRESETS",
-        presets.is_pointer_button_down_on(),
+        widgets::pressed(&presets),
     );
     egui::Popup::menu(&presets).show(|ui| presets_menu(ui, ctl, st));
 
@@ -169,6 +187,7 @@ pub fn show(
         "Preamp",
         Axis::Vertical,
         KNOB,
+        db_to_unit(pre),
         f64::from(pre),
     );
     if let Some(v) = s.value {
@@ -177,8 +196,8 @@ pub fn show(
     if s.response.double_clicked() {
         ctl.set_preamp(0.0);
     }
-    let pressed = s.response.is_pointer_button_down_on();
-    s.response.on_hover_text(format!(
+    let pressed = s.pressed;
+    s.value_tooltip(format!(
         "Preamp {:+.1} dB",
         ctl.config().equalizer.preamp_db
     ));
@@ -201,6 +220,7 @@ pub fn show(
             &label,
             Axis::Vertical,
             KNOB,
+            db_to_unit(db),
             f64::from(db),
         );
         if let Some(v) = s.value {
@@ -209,10 +229,9 @@ pub fn show(
         if s.response.double_clicked() {
             ctl.set_eq_band(i, 0.0);
         }
-        let pressed = s.response.is_pointer_button_down_on();
+        let pressed = s.pressed;
         let db = ctl.config().equalizer.bands_db[i];
-        s.response
-            .on_hover_text(format!("{label}: {db:+.1} dB (double-click to reset)"));
+        s.value_tooltip(format!("{label}: {db:+.1} dB (double-click to reset)"));
         look.eq_slider(&painter, rect, db, pressed);
     }
     actions

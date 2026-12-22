@@ -101,7 +101,8 @@ git tag v0.2.0 && git push origin main v0.2.0
 Mouse:
 
 - Double-click a playlist row to play it.
-- Double-click a title bar to shade the window.
+- Scroll the wheel over the playlist to scroll it.
+- Double-click the main title bar to shade the window.
 - Double-click an EQ slider to reset it.
 - Right-click the main window for the full menu.
 

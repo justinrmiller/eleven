@@ -87,7 +87,7 @@ fn main() -> eframe::Result {
         options,
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
-            cc.egui_ctx.set_visuals(egui::Visuals::dark());
+            eleven_app::ui::configure(&cc.egui_ctx);
             Ok(Box::new(ElevenApp::new(
                 controller,
                 Box::new(NativeFileChooser),

@@ -46,3 +46,24 @@ sends `ViewportCommand::Minimized(false)` to clear the stale flag. Test:
 
 If the fix has landed, remove `clear_stale_minimized`, the `minimized_lost_focus` field, the
 extra line in the `Action::Minimize` arm, the test above, and this section.
+
+### Moving the window leaves the mouse button "held" (egui 0.38.1)
+
+**Symptom without the workaround:** after the window is moved by its title bar, tooltips and
+hovering stop working until the next click, and that click may not do what it should. Seen on
+X11 with Openbox; upstream reports also cover Wayland.
+
+**Cause:** `ViewportCommand::StartDrag` hands the pointer to the window system, which keeps the
+button release for itself. egui never gets it, so `PointerState` still has the button down and
+the title bar still counts as dragged.
+
+**Upstream:** [egui#7959](https://github.com/emilk/egui/issues/7959) (open on 2026-12-22).
+
+**Workaround:** `drag_area` in `crates/app/src/ui/main_window.rs` calls `Context::stop_dragging`
+and resets `InputState::pointer` right after sending `StartDrag`. Where the release does arrive,
+it has no effect. Test: `hovering_works_after_moving_the_window` in `crates/app/tests/ui.rs`.
+
+**How to tell whether a new release fixes it:** check whether #7959 is closed, then comment out
+the two calls, run the app, move the window by its title bar and hover over the volume slider
+without clicking. If the tooltip shows, remove the two calls, the test and this section. Keep
+`drag_started_by(PointerButton::Primary)`: that is a separate fix.

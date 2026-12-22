@@ -63,7 +63,7 @@ pub enum Action {
     LoadPlaylist,
     /// Save the playlist to a file.
     SavePlaylist,
-    /// Show file info for the first selected entry.
+    /// Show file info for the first selected entry, or else the one in the title display.
     FileInfo,
     /// Show the about box.
     About,

@@ -51,6 +51,7 @@ fn rig_with(config: Config, tracks: usize, chooser: FakeChooser, skins: Option<P
             },
             app,
         );
+    eleven_app::ui::configure(&harness.ctx);
     harness.run_steps(2);
     Rig { harness, backend }
 }
@@ -91,6 +92,80 @@ impl Rig {
             self.harness.step();
         }
         self.harness.run_steps(1);
+    }
+
+    /// Moves the pointer.
+    fn point(&mut self, pos: Pos2) {
+        self.harness.event(Event::PointerMoved(pos));
+        self.harness.step();
+    }
+
+    /// Presses or releases a mouse button at `pos`.
+    fn button(&mut self, pos: Pos2, button: PointerButton, pressed: bool) {
+        self.harness.event(Event::PointerButton {
+            pos,
+            button,
+            pressed,
+            modifiers: Modifiers::NONE,
+        });
+        self.harness.step();
+    }
+
+    fn right_click(&mut self, pos: Pos2) {
+        self.point(pos);
+        self.button(pos, PointerButton::Secondary, true);
+        self.button(pos, PointerButton::Secondary, false);
+        self.harness.run_steps(3);
+    }
+
+    fn wheel(&mut self, points: f32) {
+        self.harness.event(Event::MouseWheel {
+            unit: egui::MouseWheelUnit::Point,
+            delta: vec2(0.0, points),
+            modifiers: Modifiers::NONE,
+            phase: egui::TouchPhase::Move,
+            source: egui::MouseWheelSource::Wheel,
+        });
+        self.harness.run_steps(20);
+    }
+
+    /// The point `x`, `y` (0..1) of the way across the control called `label`.
+    fn at(&self, label: &str, x: f32, y: f32) -> Pos2 {
+        let rect = self.harness.get_by_label(label).rect();
+        rect.min + rect.size() * vec2(x, y)
+    }
+
+    /// Runs one frame and returns the commands it sent to the window.
+    fn window_commands(&mut self) -> Vec<egui::ViewportCommand> {
+        self.harness.step();
+        self.harness
+            .output()
+            .viewport_output
+            .get(&egui::ViewportId::ROOT)
+            .map(|v| v.commands.clone())
+            .unwrap_or_default()
+    }
+
+    /// Reports a playing, seekable, 100-second track.
+    fn play_100_seconds(&mut self) {
+        self.click("Play");
+        self.backend
+            .lock()
+            .unwrap()
+            .events
+            .push(PlayerEvent::Started(TrackInfo {
+                sample_rate: 44_100,
+                channels: 2,
+                duration: Some(Duration::from_secs(100)),
+                seekable: true,
+                codec: "mp3".into(),
+                ..TrackInfo::default()
+            }));
+        self.harness.run_steps(2);
+    }
+
+    fn position(&self) -> f32 {
+        self.backend.lock().unwrap().position.as_secs_f32()
     }
 
     fn plays(&self) -> Vec<Location> {
@@ -164,20 +239,7 @@ fn xmms_keyboard_shortcuts() {
 #[test]
 fn seek_keys_and_seek_bar() {
     let mut r = rig(1);
-    r.click("Play");
-    r.backend
-        .lock()
-        .unwrap()
-        .events
-        .push(PlayerEvent::Started(TrackInfo {
-            sample_rate: 44_100,
-            channels: 2,
-            duration: Some(Duration::from_secs(100)),
-            seekable: true,
-            codec: "mp3".into(),
-            ..TrackInfo::default()
-        }));
-    r.harness.run_steps(2);
+    r.play_100_seconds();
     r.key(Key::ArrowRight);
     assert_eq!(r.backend.lock().unwrap().position, Duration::from_secs(5));
     r.key(Key::ArrowLeft);
@@ -514,9 +576,15 @@ fn windows_open_from_shortcuts_and_menus() {
     assert!(r.app().state.show_prefs);
     r.harness.run_steps(2);
     assert!(r.exists("Scroll long titles"));
-    r.click("1. Fake Artist - Title of 00");
+    // Not by its title: the shortcut list in the about window says "File info" too.
+    assert_eq!(r.app().state.info, None);
     r.key_mod(cmd(), Key::I);
-    assert!(r.exists("File info"));
+    assert_eq!(
+        r.app().state.info,
+        r.app().controller.displayed_id(),
+        "nothing is selected: the track in the title display"
+    );
+    assert!(r.exists("/music/00.mp3"));
 }
 
 #[test]
@@ -824,4 +892,301 @@ fn equalizer_auto_presets() {
     assert!(r.app().controller.config().eq_auto);
     r.click("Equalizer auto");
     assert!(!r.app().controller.config().eq_auto);
+}
+
+#[test]
+fn the_wheel_scrolls_the_playlist() {
+    let mut r = rig(40);
+    // The rows cover the list, so this is where the pointer usually is.
+    let row = r.at("3. Fake Artist - Title of 02", 0.5, 0.5);
+    r.point(row);
+    r.wheel(-100.0);
+    assert_eq!(r.app().state.pl_scroll, 7, "100 points of 13-point rows");
+    r.wheel(100.0);
+    assert_eq!(r.app().state.pl_scroll, 0);
+    let bar = r.at("Playlist scroll", 0.5, 0.5);
+    r.point(bar);
+    r.wheel(-100.0);
+    assert_eq!(r.app().state.pl_scroll, 7);
+    // Elsewhere, and under a dialog, the list stays put.
+    let volume = r.at("Volume", 0.5, 0.5);
+    r.point(volume);
+    r.wheel(-100.0);
+    r.key(Key::J);
+    r.point(bar);
+    r.wheel(-100.0);
+    assert_eq!(r.app().state.pl_scroll, 7);
+}
+
+#[test]
+fn only_the_left_button_moves_sliders() {
+    for button in [PointerButton::Secondary, PointerButton::Middle] {
+        let mut r = rig(1);
+        r.play_100_seconds();
+        let volume = r.app().controller.config().volume;
+        for label in ["Volume", "Seek"] {
+            let pos = r.at(label, 0.2, 0.5);
+            r.point(pos);
+            r.button(pos, button, true);
+            assert_eq!(r.app().state.seek_drag, None);
+            r.button(pos, button, false);
+            r.key(Key::Escape);
+        }
+        assert!((r.app().controller.config().volume - volume).abs() < f32::EPSILON);
+        assert_eq!(r.app().state.seek_drag, None, "the seek bar is not stuck");
+        assert!(r.position() < 1.0);
+    }
+}
+
+#[test]
+fn hovering_works_after_moving_the_window() {
+    use egui::ViewportCommand::StartDrag;
+    let mut r = rig(1);
+    let title = r.at("Menu", 0.5, 0.5) + vec2(100.0, 0.0);
+    // A drag with the right button would leave the window stuck to the pointer.
+    r.point(title);
+    r.button(title, PointerButton::Secondary, true);
+    r.harness
+        .event(Event::PointerMoved(title + vec2(10.0, 0.0)));
+    assert!(!r.window_commands().contains(&StartDrag));
+    r.button(title, PointerButton::Secondary, false);
+
+    r.point(title);
+    r.button(title, PointerButton::Primary, true);
+    r.harness
+        .event(Event::PointerMoved(title + vec2(10.0, 0.0)));
+    assert!(r.window_commands().contains(&StartDrag));
+    // The window system moves the window and keeps the button release. Hovering still works,
+    let volume = r.at("Volume", 0.6, 0.5);
+    r.point(volume);
+    r.harness.run_steps(60);
+    assert!(r.exists("Volume: 8.8 / 11"), "the tooltip shows");
+    // and so does the first drag.
+    r.button(volume, PointerButton::Primary, true);
+    for x in [10.0, 20.0, 30.0, 40.0] {
+        r.point(volume - vec2(x, 0.0));
+    }
+    assert!(r.app().controller.config().volume < 0.01);
+}
+
+#[test]
+fn tab_does_not_disable_the_shortcuts() {
+    let mut r = rig(2);
+    r.click("2. Fake Artist - Title of 01");
+    r.key(Key::Tab);
+    r.key(Key::S);
+    assert!(r.app().controller.config().shuffle);
+    // Enter presses the focused control instead of playing the selection.
+    r.key(Key::Enter);
+    assert!(r.plays().is_empty());
+    r.key(Key::Escape);
+    r.key(Key::Enter);
+    assert_eq!(r.plays(), [file(1)]);
+}
+
+#[test]
+fn grabbing_a_knob_does_not_move_it() {
+    let mut r = rig(1);
+    let grab = r.at("1K Hz", 0.5, 0.5) + vec2(0.0, 5.0);
+    r.press_at(grab);
+    let gain = |r: &Rig| r.app().controller.config().equalizer.bands_db[4];
+    assert!(gain(&r).abs() < f32::EPSILON, "{}", gain(&r));
+    // Dragging moves the knob by as much as the pointer: 13 of 52 points is a quarter of 24 dB.
+    r.harness.run_steps(30);
+    r.point(grab);
+    r.button(grab, PointerButton::Primary, true);
+    r.point(grab - vec2(0.0, 13.0));
+    r.button(grab - vec2(0.0, 13.0), PointerButton::Primary, false);
+    assert!((gain(&r) - 6.0).abs() < 0.01, "{}", gain(&r));
+}
+
+#[test]
+fn dragging_the_seek_bar_shows_the_time() {
+    let mut r = rig(1);
+    r.play_100_seconds();
+    let (from, to) = (r.at("Seek", 0.2, 0.5), r.at("Seek", 0.5, 0.5));
+    r.point(from);
+    r.button(from, PointerButton::Primary, true);
+    r.point(to);
+    r.harness.run_steps(2);
+    assert!(r.exists("Seek to 0:50"));
+    assert!(r.position() < 1.0, "seeks on release");
+    r.button(to, PointerButton::Primary, false);
+    assert!((r.position() - 50.0).abs() < 1.0, "{}", r.position());
+    r.harness.run_steps(2);
+    assert!(!r.exists("Seek to 0:50"));
+    // Escape gives up the drag.
+    r.harness.run_steps(30);
+    r.point(from);
+    r.button(from, PointerButton::Primary, true);
+    r.point(from + vec2(20.0, 0.0));
+    r.key(Key::Escape);
+    assert_eq!(r.app().state.seek_drag, None);
+    r.button(from + vec2(20.0, 0.0), PointerButton::Primary, false);
+    assert!((r.position() - 50.0).abs() < 1.0, "{}", r.position());
+}
+
+#[test]
+fn file_info_is_about_the_clicked_track() {
+    let mut r = rig(5);
+    let info_row = |r: &Rig| {
+        let id = r.app().state.info?;
+        r.app().controller.playlist().index_of(id)
+    };
+    // The menu of a row in a selection of several.
+    r.key_mod(cmd(), Key::A);
+    let row = r.at("4. Fake Artist - Title of 03", 0.3, 0.5);
+    r.right_click(row);
+    r.click("File info");
+    assert_eq!(info_row(&r), Some(3));
+    // The title display shows the playing track, whichever is selected.
+    r.app_mut().state.info = None;
+    r.app_mut().controller.play_index(2);
+    r.harness.run_steps(30);
+    r.click("1. Fake Artist - Title of 00");
+    r.harness.run_steps(30);
+    let title = r.at("Volume", 0.5, 0.0) - vec2(0.0, 27.0);
+    r.press_at(title);
+    r.press_at(title);
+    assert_eq!(info_row(&r), Some(2));
+}
+
+#[test]
+fn right_click_opens_the_menu_over_any_control() {
+    let mut r = rig(1);
+    for label in [
+        "Time display",
+        "Visualizer",
+        "Volume",
+        "Seek",
+        "Play",
+        "Menu",
+    ] {
+        assert!(!r.exists("About eleven"));
+        let pos = r.at(label, 0.5, 0.5);
+        r.right_click(pos);
+        assert!(r.exists("About eleven"), "over {label}");
+        r.key(Key::Escape);
+        r.harness.run_steps(20);
+    }
+    // The menu covers the controls under it.
+    let pos = r.at("Volume", 0.5, 0.5);
+    r.right_click(pos);
+    r.click("About eleven");
+    assert!(r.app().state.show_about);
+    r.app_mut().state.show_about = false;
+    r.key_mod(cmd(), Key::W);
+    let pos = r.at("Play", 0.5, 0.5);
+    r.right_click(pos);
+    assert!(r.exists("About eleven"), "shaded");
+}
+
+#[test]
+fn the_window_grows_while_a_menu_or_dialog_is_open() {
+    use egui::ViewportCommand::InnerSize;
+    let config = Config {
+        shaded: true,
+        show_equalizer: false,
+        show_playlist: false,
+        ..Config::default()
+    };
+    let mut r = rig_with(config, 1, FakeChooser::default(), None);
+    let height = |r: &mut Rig| {
+        let mut height = None;
+        for _ in 0..4 {
+            for command in r.window_commands() {
+                if let InnerSize(size) = command {
+                    height = Some(size.y);
+                }
+            }
+        }
+        height
+    };
+    let grown = Some(eleven_app::ui::OVERLAY_HEIGHT);
+    r.harness.get_by_label("Menu").click();
+    assert_eq!(height(&mut r), grown);
+    r.harness.key_press(Key::Escape);
+    assert_eq!(height(&mut r), Some(14.0));
+    r.harness.key_press(Key::J);
+    assert_eq!(height(&mut r), grown);
+    r.harness.key_press(Key::Escape);
+    assert_eq!(height(&mut r), Some(14.0));
+}
+
+#[test]
+fn dialogs_and_menus_fit_the_window() {
+    let long = "A very long name that goes on and on, much wider than the player's window";
+    let mut config = Config {
+        output_device: Some(long.to_owned()),
+        ..Config::default()
+    };
+    config.eq_presets = (0..30)
+        .map(|i| eleven_core::eq::EqPreset {
+            name: format!("{i} {long}"),
+            preamp_db: 0.0,
+            bands_db: [0.0; 10],
+        })
+        .collect();
+    let mut r = rig_with(config, 0, FakeChooser::default(), None);
+    let path = format!("/music/{long}/{long}.mp3");
+    r.app_mut().controller.add_location(&path);
+    let fits = |r: &mut Rig, label: &str| {
+        r.harness.run_steps(4);
+        let rect = r.harness.get_by_label(label).rect();
+        let window = r.harness.ctx.content_rect();
+        assert!(window.contains_rect(rect), "{label}: {rect:?}");
+    };
+    r.app_mut().state.show_about = true;
+    fits(&mut r, "Previous / Play / Pause / Stop / Next");
+    r.app_mut().state.show_about = false;
+    r.harness.run_steps(2);
+    r.click("File info (I)");
+    fits(&mut r, &path);
+    r.app_mut().state.info = None;
+    r.app_mut().state.show_prefs = true;
+    r.app_mut().state.devices = Some(vec![long.to_owned()]);
+    r.harness.run_steps(4);
+    r.harness
+        .get_by_role(egui::accesskit::Role::ComboBox)
+        .click();
+    fits(&mut r, "System default");
+    fits(&mut r, long);
+    r.key(Key::Escape);
+    r.app_mut().state.show_prefs = false;
+    r.harness.run_steps(2);
+    r.click("Presets");
+    fits(&mut r, "Save preset...");
+    fits(&mut r, "Reset to flat");
+}
+
+#[test]
+fn egui_is_configured_for_the_player() {
+    // A bare context: the test harness picks a theme itself, and the app undoes other zooms.
+    let ctx = egui::Context::default();
+    eleven_app::ui::configure(&ctx);
+    let input = egui::RawInput {
+        system_theme: Some(egui::Theme::Light),
+        events: vec![
+            Event::ModifiersChanged(cmd()),
+            Event::Key {
+                key: Key::Plus,
+                physical_key: None,
+                pressed: true,
+                repeat: false,
+                modifiers: cmd(),
+            },
+        ],
+        ..egui::RawInput::default()
+    };
+    for input in [input, egui::RawInput::default()] {
+        let mut output = ctx.run_ui(input, |ui| {
+            assert!(
+                ui.visuals().dark_mode,
+                "menus and dialogs ignore a light system theme"
+            );
+        });
+        output.textures_delta.clear();
+    }
+    // Double size is the only zoom.
+    assert!((ctx.zoom_factor() - 1.0).abs() < f32::EPSILON);
 }
