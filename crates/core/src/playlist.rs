@@ -38,7 +38,10 @@ impl Location {
             {
                 rest = &rest["localhost".len()..];
             }
-            return Self::File(path_from_bytes(percent_decode(rest)));
+            let bytes = percent_decode(rest);
+            #[cfg(windows)]
+            let bytes = windows_path(&String::from_utf8_lossy(&bytes)).into_bytes();
+            return Self::File(path_from_bytes(bytes));
         }
         let path = PathBuf::from(trimmed);
         match base_dir {
@@ -123,7 +126,41 @@ fn path_from_bytes(bytes: Vec<u8>) -> PathBuf {
     }
     #[cfg(not(unix))]
     {
-        PathBuf::from(String::from_utf8_lossy(&bytes).into_owned())
+        PathBuf::from(
+            String::from_utf8(bytes)
+                .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()),
+        )
+    }
+}
+
+/// The Windows path for the decoded part of a `file://` URL after the slashes: `/C:/a` is
+/// `C:\a`, and `server/share/a` is the network path `\\server\share\a`.
+#[cfg(any(windows, test))]
+fn windows_path(url_path: &str) -> String {
+    let has_drive = |s: &str| {
+        let b = s.as_bytes();
+        b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':'
+    };
+    let path = match url_path.strip_prefix('/') {
+        Some(rest) if has_drive(rest) => rest.to_owned(),
+        // `file://C:/a` is malformed but common.
+        None if !url_path.is_empty() && !has_drive(url_path) => format!("//{url_path}"),
+        _ => url_path.to_owned(),
+    };
+    path.replace('/', "\\")
+}
+
+/// The part of a `file://` URL after the slashes for a Windows path: the reverse of
+/// [`windows_path`].
+#[cfg(any(windows, test))]
+fn windows_url_path(path: &str) -> String {
+    let path = path.replace('\\', "/");
+    if let Some(network) = path.strip_prefix("//") {
+        network.to_owned()
+    } else if path.starts_with('/') {
+        path
+    } else {
+        format!("/{path}")
     }
 }
 
@@ -137,6 +174,8 @@ fn file_url(path: &Path) -> String {
     };
     #[cfg(not(unix))]
     let bytes = path.to_string_lossy().into_owned().into_bytes();
+    #[cfg(windows)]
+    let bytes = windows_url_path(&String::from_utf8_lossy(&bytes)).into_bytes();
     let mut url = String::from("file://");
     for b in bytes {
         if b.is_ascii_alphanumeric() || b"-._~/".contains(&b) {
@@ -925,6 +964,37 @@ mod tests {
             Location::parse("  x.wav \r", None),
             Location::File("x.wav".into())
         );
+    }
+
+    #[test]
+    fn windows_paths_in_file_urls() {
+        for (url_path, path) in [
+            ("/C:/Music/My Song.mp3", r"C:\Music\My Song.mp3"),
+            ("server/share/a.mp3", r"\\server\share\a.mp3"),
+            ("/tmp/a.mp3", r"\tmp\a.mp3"),
+        ] {
+            assert_eq!(windows_path(url_path), path);
+            assert_eq!(windows_url_path(path), url_path);
+        }
+        assert_eq!(windows_path("C:/a.mp3"), r"C:\a.mp3");
+        assert_eq!(windows_path(r"C:\a.mp3"), r"C:\a.mp3");
+        assert_eq!(windows_path(""), "");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_file_urls_round_trip() {
+        assert_eq!(
+            Location::parse("file:///C:/Music/My%20Song.mp3", None),
+            Location::File(r"C:\Music\My Song.mp3".into())
+        );
+        // A trailing space forces a URL.
+        for path in [r"C:\Music\a.mp3 ", r"\\server\share\a.mp3 "] {
+            let location = Location::File(path.into());
+            let written = location.as_playlist_string();
+            assert!(written.starts_with("file://"), "{written}");
+            assert_eq!(Location::parse(&written, None), location);
+        }
     }
 
     #[test]

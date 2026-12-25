@@ -26,6 +26,8 @@ egui_kittest = "0.38"
 rfd = "0.18"
 # The version that eframe uses, for macOS window settings that egui has no command for.
 winit = { version = "0.30", default-features = false }
+# The version that eframe uses, for the window handle that souvlaki needs on Windows.
+raw-window-handle = "0.6"
 souvlaki = { version = "0.9.3", default-features = false, features = ["use_zbus"] }
 
 # Audio

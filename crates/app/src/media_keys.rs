@@ -1,8 +1,10 @@
 //! OS media keys and "Now Playing" integration via souvlaki: MPRIS on Linux,
-//! `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` on macOS.
+//! `MPRemoteCommandCenter` / `MPNowPlayingInfoCenter` on macOS, `SystemMediaTransportControls` on
+//! Windows.
 //!
-//! Excluded from the coverage gate: it needs a D-Bus session or a macOS app session.
+//! Excluded from the coverage gate: it needs a D-Bus session, or a macOS or Windows app session.
 
+use std::ffi::c_void;
 use std::time::Duration;
 
 use crossbeam_channel::{Receiver, Sender};
@@ -43,15 +45,22 @@ pub fn map_event(event: &MediaControlEvent) -> Option<MediaCommand> {
 
 impl SystemMediaControls {
     /// Registers with the OS. `notify` is called (from souvlaki's thread) on each event so the
-    /// UI can wake up.
+    /// UI can wake up. `hwnd` is the window's handle, which Windows needs and others ignore.
     ///
     /// # Errors
     /// Returns a description if the platform service is unavailable.
-    pub fn new(notify: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+    pub fn new(
+        notify: impl Fn() + Send + Sync + 'static,
+        hwnd: Option<*mut c_void>,
+    ) -> Result<Self, String> {
+        // souvlaki panics on Windows without one.
+        if cfg!(windows) && hwnd.is_none() {
+            return Err("no window handle".to_owned());
+        }
         let config = PlatformConfig {
             display_name: "eleven",
             dbus_name: "eleven",
-            hwnd: None,
+            hwnd,
         };
         let mut controls = Souvlaki::new(config).map_err(|e| format!("{e:?}"))?;
         let (tx, rx): (Sender<MediaCommand>, Receiver<MediaCommand>) =
@@ -116,14 +125,18 @@ pub fn session_bus_available() -> bool {
         .is_some_and(|dir| dir.join("bus").exists())
 }
 
-/// Creates system media controls, or a no-op implementation if they are unavailable.
+/// Creates system media controls, or a no-op implementation if they are unavailable. On Windows
+/// they need `hwnd`, the handle of the window; elsewhere it is ignored.
 #[must_use]
-pub fn create(notify: impl Fn() + Send + Sync + 'static) -> Box<dyn MediaControls> {
+pub fn create(
+    notify: impl Fn() + Send + Sync + 'static,
+    hwnd: Option<*mut c_void>,
+) -> Box<dyn MediaControls> {
     if !session_bus_available() {
         log::info!("media keys unavailable: no D-Bus session bus");
         return Box::new(NoMediaControls);
     }
-    match SystemMediaControls::new(notify) {
+    match SystemMediaControls::new(notify, hwnd) {
         Ok(c) => Box::new(c),
         Err(e) => {
             log::info!("media keys unavailable: {e}");

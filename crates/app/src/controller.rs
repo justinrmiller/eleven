@@ -521,6 +521,13 @@ impl Controller {
         }
     }
 
+    /// Replaces the OS media controls, for platforms that need the window first (Windows). The
+    /// new ones are told about the current track on the next [`Controller::update`].
+    pub fn set_media_controls(&mut self, media: Box<dyn MediaControls>) {
+        self.media = media;
+        self.last_published = None;
+    }
+
     fn publish_media_state(&mut self) {
         let shown = self.display_entry().map(|(_, e)| e);
         // Without the artist, which is told separately.
@@ -1147,7 +1154,8 @@ mod tests {
     }
 
     fn file(i: usize) -> Location {
-        Location::File(PathBuf::from(format!("/music/{i:02}.mp3")))
+        // On Windows the player adds the drive.
+        Location::File(std::path::absolute(format!("/music/{i:02}.mp3")).unwrap())
     }
 
     fn push_event(r: &Rig, e: PlayerEvent) {
@@ -1730,6 +1738,20 @@ mod tests {
             Location::File(p) => assert!(p.is_absolute(), "{p:?}"),
             other => panic!("{other:?}"),
         }
+    }
+
+    #[test]
+    fn media_controls_set_later_hear_about_the_current_track() {
+        let mut r = with_tracks(1);
+        r.c.play();
+        r.c.update(0.0);
+        let late = FakeMediaControls::default();
+        let state = Arc::clone(&late.state);
+        r.c.set_media_controls(Box::new(late));
+        r.c.update(0.0);
+        let told = r.media.lock().unwrap().title.clone();
+        assert!(told.is_some());
+        assert_eq!(state.lock().unwrap().title, told);
     }
 
     #[test]

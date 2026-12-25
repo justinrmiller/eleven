@@ -22,7 +22,7 @@ It goes to eleven.
   - Total and selected playing time.
   - Tags are read in the background.
 - **Skins.** An original built-in look, plus classic Winamp 2 / XMMS `.wsz` skins. If a skin has no usable equalizer or playlist artwork, those sections fall back to the built-in look. The loader also accepts common quirks: upper-case names, files in sub-folders, and short `viscolor.txt` palettes. It has been checked against five skins from the Winamp Skin Museum.
-- **OS integration.** Media keys and "Now Playing" (MPRIS on Linux, Now Playing on macOS), native file dialogs, and keyboard shortcuts that follow XMMS.
+- **OS integration.** Media keys and "Now Playing" (MPRIS on Linux, Now Playing on macOS, the system media controls on Windows), native file dialogs, and keyboard shortcuts that follow XMMS.
 - **Persistence.** Settings, EQ presets, the playlist and the current track are saved between runs.
 
 ## Building and running
@@ -33,6 +33,7 @@ The Rust toolchain is pinned in `rust-toolchain.toml`; `rustup` installs it auto
 |---|---|---|
 | **Linux** | `pkg-config`, `libasound2-dev` (Debian/Ubuntu) or `alsa-lib-devel` (Fedora) | X11 or Wayland with `libxkbcommon-x11`, plus an xdg-desktop-portal for file dialogs. PulseAudio and PipeWire work through their ALSA plugins. |
 | **macOS** | Xcode command-line tools | macOS 11+ |
+| **Windows** (experimental) | Visual Studio Build Tools with the C++ workload | Windows 10+ |
 
 ```sh
 make run                         # release build and run
@@ -108,7 +109,7 @@ Mouse:
 
 ## Configuration and skins
 
-Files live in `~/.config/eleven/` on Linux and `~/Library/Application Support/eleven/` on macOS. Set `ELEVEN_CONFIG_DIR` to override the location.
+Files live in `~/.config/eleven/` on Linux and `~/Library/Application Support/eleven/` on macOS and `%APPDATA%\eleven\` on Windows. Set `ELEVEN_CONFIG_DIR` to override the location.
 
 - `config.toml`: settings, EQ state and user presets. Unknown or missing keys are tolerated. If the file can't be read at all (a typo, say), eleven starts with defaults and keeps the broken file as `config.toml.bad`, so your settings aren't lost.
 - `playlist.m3u`: the auto-saved playlist.
@@ -156,7 +157,7 @@ make cov     # line coverage via cargo-llvm-cov, gated at 90 %
 
 Coverage is about 95 % of lines. Excluded from the gate are `cpal_out.rs` (needs a sound card), `media_keys.rs` (needs a D-Bus or macOS session) and `main.rs`.
 
-CI (`.github/workflows/ci.yml`) runs on Ubuntu and macOS. It runs fmt, clippy and tests on both, coverage on Linux, and builds the `.app` bundle on macOS.
+CI (`.github/workflows/ci.yml`) runs on Ubuntu, macOS and Windows. It runs fmt, clippy and tests on all three, coverage on Linux, and builds the `.app` bundle on macOS.
 
 ## Known limitations
 
@@ -169,5 +170,5 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu and macOS. It runs fmt, clippy an
   - Shaped skin windows (`region.txt`).
   - Old Shoutcast v1 servers that answer with `ICY 200 OK` instead of HTTP.
   - Playlist files behind a URL (`http://.../radio.pls`). Open the stream's own URL, or a downloaded copy of the file.
-  - Windows (probably close, but untested).
+- **Windows is experimental.** It builds and its tests run in CI, but there are no packages yet: build it from source.
 - **Fixed EQ curve.** The equalizer uses fixed-Q peaking filters, so neighbouring bands overlap, which is noticeable at 12/14/16 kHz.

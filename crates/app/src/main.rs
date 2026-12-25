@@ -3,6 +3,9 @@
 //! Usage: `eleven [FILE | FOLDER | PLAYLIST | URL]...` — arguments are added to the playlist and
 //! the first one starts playing.
 
+// No console window beside the player. Debug builds keep it, for the log.
+#![cfg_attr(all(windows, not(debug_assertions)), windows_subsystem = "windows")]
+
 use std::sync::{Arc, OnceLock};
 
 use eframe::egui;
@@ -43,7 +46,11 @@ fn main() -> eframe::Result {
     let backend = EngineBackend::start(config.output_device.clone(), Arc::clone(&notify));
     let tags = MetadataScanner::new(2, &notify);
     let media_notify = Arc::clone(&notify);
-    let media = eleven_app::media_keys::create(move || media_notify());
+    // Windows needs the window for these, so they are set once it exists.
+    #[cfg(windows)]
+    let media = Box::new(eleven_app::backend::NoMediaControls);
+    #[cfg(not(windows))]
+    let media = eleven_app::media_keys::create(move || media_notify(), None);
     let sections = Sections {
         shaded: config.shaded,
         equalizer: config.show_equalizer,
@@ -91,6 +98,11 @@ fn main() -> eframe::Result {
         Box::new(move |cc| {
             let _ = ctx_slot.set(cc.egui_ctx.clone());
             eleven_app::ui::configure(&cc.egui_ctx);
+            #[cfg(windows)]
+            controller.set_media_controls(eleven_app::media_keys::create(
+                move || media_notify(),
+                window_handle(cc),
+            ));
             Ok(Box::new(ElevenApp::new(
                 controller,
                 Box::new(NativeFileChooser::new(notify)),
@@ -98,4 +110,14 @@ fn main() -> eframe::Result {
             )))
         }),
     )
+}
+
+/// The Win32 handle of the app's window.
+#[cfg(windows)]
+fn window_handle(cc: &eframe::CreationContext<'_>) -> Option<*mut std::ffi::c_void> {
+    use raw_window_handle::{HasWindowHandle as _, RawWindowHandle};
+    match cc.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(handle) => Some(handle.hwnd.get() as *mut std::ffi::c_void),
+        _ => None,
+    }
 }

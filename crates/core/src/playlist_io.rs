@@ -376,7 +376,8 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let items = vec![
             PlaylistItem {
-                location: file("/music/one.flac"),
+                // With the drive on Windows, as loading adds it.
+                location: Location::File(std::path::absolute("/music/one.flac").unwrap()),
                 title: Some("One".into()),
                 duration: Some(Duration::from_secs(3)),
             },
@@ -424,7 +425,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("list.m3u");
         std::fs::write(&path, "#EXTM3U\n/old/entry.mp3\n").unwrap();
-        let items = vec![PlaylistItem::new(file("/music/new.flac"))];
+        let items = vec![PlaylistItem::new(Location::File(
+            std::path::absolute("/music/new.flac").unwrap(),
+        ))];
         save(&path, &items).unwrap();
         assert_eq!(load(&path).unwrap(), items);
         assert_eq!(

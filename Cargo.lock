@@ -1237,6 +1237,7 @@ dependencies = [
  "env_logger",
  "fastrand",
  "log",
+ "raw-window-handle",
  "rfd",
  "souvlaki",
  "tempfile",

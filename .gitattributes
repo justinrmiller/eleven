@@ -1,0 +1,2 @@
+# rustfmt and the shell scripts need LF, also in Windows checkouts.
+* text=auto eol=lf

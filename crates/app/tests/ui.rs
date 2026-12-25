@@ -67,7 +67,8 @@ fn rig(tracks: usize) -> Rig {
 }
 
 fn file(i: usize) -> Location {
-    Location::File(PathBuf::from(format!("/music/{i:02}.mp3")))
+    // On Windows the player adds the drive.
+    Location::File(std::path::absolute(format!("/music/{i:02}.mp3")).unwrap())
 }
 
 impl Rig {
@@ -627,7 +628,7 @@ fn windows_open_from_shortcuts_and_menus() {
         r.app().controller.displayed_id(),
         "nothing is selected: the track in the title display"
     );
-    assert!(r.exists("/music/00.mp3"));
+    assert!(r.exists(&file(0).as_playlist_string()));
 }
 
 #[test]
@@ -1324,7 +1325,8 @@ fn dialogs_and_menus_fit_the_window() {
         })
         .collect();
     let mut r = rig_with(config, 0, FakeChooser::default(), None);
-    let path = format!("/music/{long}/{long}.mp3");
+    let path = std::path::absolute(format!("/music/{long}/{long}.mp3")).unwrap();
+    let path = path.to_str().unwrap().to_owned();
     r.app_mut().controller.add_location(&path);
     let fits = |r: &mut Rig, label: &str| {
         r.harness.run_steps(4);

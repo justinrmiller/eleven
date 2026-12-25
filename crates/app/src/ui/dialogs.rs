@@ -513,10 +513,7 @@ mod tests {
         let skins = home.join(".config").join("eleven").join("skins");
         assert_eq!(
             home_relative(&skins, Some(home)),
-            format!(
-                "~{MAIN_SEPARATOR}{}",
-                Path::new(".config/eleven/skins").display()
-            )
+            ["~", ".config", "eleven", "skins"].join(std::path::MAIN_SEPARATOR_STR)
         );
         assert_eq!(
             home_relative(Path::new("/elsewhere/skins"), Some(home)),
