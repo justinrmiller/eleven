@@ -31,8 +31,9 @@ trap 'rm -rf "$tmp"' EXIT
 mkdir -p dist "$tmp/$name"
 cp "$exe" README.md "$tmp/$name/"
 
-# Git Bash has no zip.
-SRC="$(cygpath -w "$tmp/$name")" DEST="$(cygpath -w "$PWD/dist/$name.zip")" \
-  powershell.exe -NoProfile -Command \
-  '$ErrorActionPreference = "Stop"; Compress-Archive -Force -LiteralPath $env:SRC -DestinationPath $env:DEST'
+# Git Bash has no zip, and PowerShell's Compress-Archive writes backslashes in the names, which
+# not every unzip tool takes for folders. Windows' own tar can write zip files.
+rm -f "dist/$name.zip"
+"$(cygpath -u "$SYSTEMROOT")/System32/tar.exe" -a -c -f "$(cygpath -w "$PWD/dist/$name.zip")" \
+  -C "$(cygpath -w "$tmp")" "$name"
 echo "Built dist/${name}.zip"
