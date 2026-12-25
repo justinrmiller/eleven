@@ -134,11 +134,35 @@ jobs:
             dist/*.zip
           if-no-files-found: error
 
+  windows:
+    name: Windows x86_64 (.zip)
+    needs: version
+    if: ${{ !failure() && !cancelled() }}
+    runs-on: windows-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Install pinned toolchain
+        run: rustup toolchain install
+      # `test` runs on Linux only.
+      - name: Test
+        run: cargo test --workspace --locked
+      - name: Package
+        shell: bash
+        run: ./scripts/package-windows.sh
+      - uses: actions/upload-artifact@v7
+        with:
+          name: eleven-windows-x86_64
+          path: dist/*.zip
+          if-no-files-found: error
+
   publish:
     name: publish GitHub release
     # Only a pushed tag publishes; manual runs on a tag ref only build.
     if: github.event_name == 'push' && startsWith(github.ref, 'refs/tags/v')
-    needs: [version, test, linux, macos]
+    needs: [version, test, linux, macos, windows]
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -161,6 +185,7 @@ jobs:
             | Platform | File |
             |---|---|
             | macOS 11+ (Apple Silicon and Intel) | `eleven-*-macos-universal.dmg` (or `.zip`) |
+            | Windows 10+ x86_64 (experimental) | `eleven-*-windows-x86_64.zip`: unzip it and run `eleven.exe` |
             | Linux x86_64, Debian/Ubuntu | `eleven_*_amd64.deb`: `sudo apt install ./eleven_*_amd64.deb` |
             | Linux ARM64, Debian/Ubuntu (e.g. Raspberry Pi OS 64-bit) | `eleven_*_arm64.deb` |
             | Linux, other distros | `eleven-*-linux-x86_64.tar.gz` or `eleven-*-linux-aarch64.tar.gz` |
@@ -172,6 +197,9 @@ jobs:
             eleven and click **Open Anyway**. On macOS 14 and earlier, right-click `eleven.app`
             and choose **Open**. Either way, `xattr -dr com.apple.quarantine /Applications/eleven.app`
             also works.
+
+            **Windows:** the app is not signed, so SmartScreen may block the first launch. Click
+            **More info**, then **Run anyway**.
 
             **Verify a download** against `SHA256SUMS.txt` (files you didn't download are skipped):
             `sha256sum -c --ignore-missing SHA256SUMS.txt` on Linux, or

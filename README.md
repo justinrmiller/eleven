@@ -66,16 +66,19 @@ git tag v0.2.0 && git push origin main v0.2.0
 | Platform | Files |
 |---|---|
 | macOS 11+ | universal (Apple Silicon + Intel) `eleven.app` as `.dmg` and `.zip` |
+| Windows 10+ x86_64 (experimental) | `.zip` with `eleven.exe` |
 | Linux x86_64 and ARM64 | `.deb` for Debian/Ubuntu, and a `.tar.gz` (built on Ubuntu 22.04, so glibc 2.35+) |
 
 - **Extras:** a `SHA256SUMS.txt` is attached too, and tags with a hyphen (`v0.2.0-beta.1`) become pre-releases.
 - **Test builds:** **Run workflow** on the Actions tab tests and builds the packages without ever publishing.
-- **Local builds:** `make dist-macos` and `make dist-linux` produce the same kinds of files in `dist/`. The `.deb`'s dependencies are computed from the binary, so a package built on a newer distro requires that distro's glibc.
+- **Local builds:** `make dist-macos`, `make dist-linux` and `make dist-windows` (in Git Bash) produce the same kinds of files in `dist/`. The `.deb`'s dependencies are computed from the binary, so a package built on a newer distro requires that distro's glibc.
 
 **macOS security warning.** The app is ad-hoc signed but not notarized, so Gatekeeper blocks the first launch.
 - **macOS 15 or later:** open System Settings → Privacy & Security and click **Open Anyway**.
 - **macOS 14 and earlier:** right-click the app and choose **Open**.
 - **To remove the warning entirely:** notarization needs an Apple Developer ID certificate stored as repository secrets.
+
+**Windows security warning.** The app isn't signed, so SmartScreen may block the first launch: click **More info**, then **Run anyway**.
 
 ## Keyboard shortcuts
 
@@ -109,7 +112,7 @@ Mouse:
 
 ## Configuration and skins
 
-Files live in `~/.config/eleven/` on Linux and `~/Library/Application Support/eleven/` on macOS and `%APPDATA%\eleven\` on Windows. Set `ELEVEN_CONFIG_DIR` to override the location.
+Files live in `~/.config/eleven/` on Linux, `~/Library/Application Support/eleven/` on macOS and `%APPDATA%\eleven\` on Windows. Set `ELEVEN_CONFIG_DIR` to override the location.
 
 - `config.toml`: settings, EQ state and user presets. Unknown or missing keys are tolerated. If the file can't be read at all (a typo, say), eleven starts with defaults and keeps the broken file as `config.toml.bad`, so your settings aren't lost.
 - `playlist.m3u`: the auto-saved playlist.
@@ -170,5 +173,5 @@ CI (`.github/workflows/ci.yml`) runs on Ubuntu, macOS and Windows. It runs fmt, 
   - Shaped skin windows (`region.txt`).
   - Old Shoutcast v1 servers that answer with `ICY 200 OK` instead of HTTP.
   - Playlist files behind a URL (`http://.../radio.pls`). Open the stream's own URL, or a downloaded copy of the file.
-- **Windows is experimental.** It builds and its tests run in CI, but there are no packages yet: build it from source.
+- **Windows is experimental.** Its tests run in CI, but it has had little use on real machines.
 - **Fixed EQ curve.** The equalizer uses fixed-Q peaking filters, so neighbouring bands overlap, which is noticeable at 12/14/16 kHz.
