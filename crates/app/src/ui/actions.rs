@@ -49,6 +49,8 @@ pub enum Action {
     ToggleTimeMode,
     /// Cycle the visualiser mode.
     CycleVis,
+    /// Show the visualizer on the full screen, or go back to the player.
+    ToggleFullScreen,
     /// Open preferences.
     Preferences,
     /// Open the skin browser.
@@ -97,6 +99,7 @@ pub fn shortcut(key: Key, m: Modifiers) -> Option<Action> {
         Key::J if plain => Action::JumpToFile,
         Key::S if plain => Action::ToggleShuffle,
         Key::R if plain => Action::ToggleRepeat,
+        Key::F if plain => Action::ToggleFullScreen,
         Key::ArrowLeft if plain => Action::SeekBack,
         Key::ArrowRight if plain => Action::SeekForward,
         Key::ArrowUp if plain => Action::VolumeUp,
@@ -129,6 +132,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Left / Right", "Seek 5 s"),
     ("Up / Down", "Volume"),
     ("S / R", "Shuffle / Repeat"),
+    ("F", "Full-screen visualizer"),
     ("Alt+G / Alt+E", "Equalizer / Playlist"),
     ("Ctrl+D", "Double size"),
     ("Ctrl+W", "Shade"),
@@ -226,6 +230,7 @@ mod tests {
             Key::ArrowUp,
             Key::ArrowDown,
             Key::R,
+            Key::F,
             Key::Delete,
             Key::Backspace,
             Key::Enter,

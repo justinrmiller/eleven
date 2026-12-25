@@ -31,6 +31,7 @@ const KEYS: &[Key] = &[
     Key::ArrowRight,
     Key::S,
     Key::R,
+    Key::F,
     Key::G,
     Key::E,
     Key::D,

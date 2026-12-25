@@ -1645,3 +1645,134 @@ fn tooltips_go_when_a_dialog_opens_over_them() {
         assert!(r.exists(tooltip), "{label}");
     }
 }
+
+const FULL_SCREEN: &str = "Full-screen visualizer";
+
+impl Rig {
+    /// What the window system reports, and the size it gives the window.
+    fn window_is(&mut self, full_screen: bool, size: egui::Vec2) {
+        let viewports = &mut self.harness.input_mut().viewports;
+        let window = viewports.entry(egui::ViewportId::ROOT).or_default();
+        window.fullscreen = Some(full_screen);
+        self.harness.set_size(size);
+    }
+
+    /// Presses a key and returns the commands that this sent to the window. (`key_press` also
+    /// releases it, in a frame of its own, and only the last frame's commands are kept.)
+    fn commands_of_key(&mut self, key: Key) -> Vec<egui::ViewportCommand> {
+        self.harness.event(Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers: Modifiers::NONE,
+        });
+        self.window_commands()
+    }
+
+    /// Runs until the window's size has settled after leaving full screen.
+    fn settle(&mut self) -> Vec<egui::ViewportCommand> {
+        (0..70).flat_map(|_| self.window_commands()).collect()
+    }
+}
+
+#[test]
+fn full_screen_and_back() {
+    use egui::ViewportCommand::{Fullscreen, InnerSize, MaxInnerSize, Resizable};
+    let mut r = rig(2);
+    let player = vec2(275.0, 398.0);
+    let screen = vec2(1920.0, 1080.0);
+    r.window_is(false, player);
+    r.harness.run_steps(2);
+    r.play_100_seconds();
+
+    let sent = r.commands_of_key(Key::F);
+    let at = |c: &egui::ViewportCommand| sent.iter().position(|s| s == c).unwrap();
+    // A window that can't be resized may not go full screen.
+    assert!(at(&Resizable(true)) < at(&Fullscreen(true)), "{sent:?}");
+    assert!(at(&MaxInnerSize(egui::Vec2::INFINITY)) < at(&Fullscreen(true)));
+    // Before the window system has done anything, "not full screen" does not mean "left".
+    assert!(r.settle().is_empty());
+    assert!(r.exists(FULL_SCREEN) && !r.exists("Play"));
+
+    r.window_is(true, screen);
+    assert!(r.settle().is_empty(), "nothing resizes the window now");
+    assert_eq!(r.harness.get_by_label(FULL_SCREEN).rect().size(), screen);
+
+    // Playback keys work; keys that need the player don't.
+    r.key(Key::C);
+    assert_eq!(r.state(), PlaybackState::Paused);
+    r.key(Key::J);
+    r.key_mod(cmd(), Key::D);
+    assert!(r.app().state.jump.is_none() && !r.app().controller.config().double_size);
+
+    // The window is still large when macOS says that full screen is over.
+    assert!(r.commands_of_key(Key::Escape).contains(&Fullscreen(false)));
+    r.window_is(false, screen);
+    for _ in 0..30 {
+        assert!(r.window_commands().is_empty());
+    }
+    r.window_is(false, player);
+    let sent = r.settle();
+    let at = |c: &egui::ViewportCommand| sent.iter().position(|s| s == c).unwrap();
+    assert!(at(&Resizable(false)) < at(&InnerSize(player)), "{sent:?}");
+    assert!(r.exists("Play") && !r.exists(FULL_SCREEN));
+}
+
+#[test]
+fn leaving_full_screen_by_other_means() {
+    use egui::ViewportCommand::{Fullscreen, InnerSize};
+    let player = vec2(275.0, 398.0);
+    let mut r = rig(1);
+    // The window manager ends it, and leaves the window at some other size.
+    r.key(Key::F);
+    r.window_is(true, vec2(1920.0, 1080.0));
+    r.harness.run_steps(2);
+    r.window_is(false, vec2(800.0, 600.0));
+    let sent = r.settle();
+    assert!(sent.contains(&InnerSize(player)), "{sent:?}");
+    assert!(r.exists("Play"));
+
+    // A double-click.
+    r.key(Key::F);
+    r.window_is(true, vec2(1920.0, 1080.0));
+    r.harness.run_steps(60);
+    let middle = Pos2::new(900.0, 500.0);
+    r.point(middle);
+    for pressed in [true, false, true] {
+        r.button(middle, PointerButton::Primary, pressed);
+    }
+    assert!(r.exists(FULL_SCREEN), "a single click does nothing");
+    r.harness.event(Event::PointerButton {
+        pos: middle,
+        button: PointerButton::Primary,
+        pressed: false,
+        modifiers: Modifiers::NONE,
+    });
+    assert!(r.window_commands().contains(&Fullscreen(false)));
+
+    // `F` again before the window is back: full screen after all.
+    assert!(r.commands_of_key(Key::F).contains(&Fullscreen(true)));
+    r.settle();
+    assert!(r.exists(FULL_SCREEN));
+}
+
+#[test]
+fn full_screen_from_the_menu_hides_the_idle_pointer() {
+    let mut r = rig(1);
+    r.right_click(Pos2::new(60.0, 60.0));
+    r.point_at_entry("Visualization");
+    let entry = r.entry("Full screen");
+    r.press_at(entry);
+    assert!(r.exists(FULL_SCREEN));
+    assert!(r.menus().is_empty());
+
+    let cursor = |r: &Rig| r.harness.output().platform_output.cursor_icon;
+    r.window_is(true, vec2(1920.0, 1080.0));
+    r.point(Pos2::new(500.0, 500.0));
+    assert_ne!(cursor(&r), egui::CursorIcon::None);
+    r.harness.run_steps(200);
+    assert_eq!(cursor(&r), egui::CursorIcon::None);
+    r.point(Pos2::new(510.0, 500.0));
+    assert_ne!(cursor(&r), egui::CursorIcon::None);
+}

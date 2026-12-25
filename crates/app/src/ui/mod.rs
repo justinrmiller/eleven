@@ -10,6 +10,7 @@ pub mod actions;
 pub mod builtin;
 pub mod dialogs;
 pub mod equalizer;
+pub mod fullscreen;
 pub mod layout;
 pub mod look;
 pub mod main_window;
@@ -30,6 +31,7 @@ pub const SKINS_RESCAN_SECS: f64 = 1.0;
 use crate::controller::{Controller, SEEK_STEP, VOLUME_STEP};
 use actions::{Action, shortcut};
 use dialogs::JumpDialog;
+use fullscreen::FullScreen;
 use layout::{Frame, Sections};
 use look::Look;
 
@@ -86,6 +88,8 @@ pub struct UiState {
     pub skin_error: Option<String>,
     /// Files are being dragged over the window.
     pub drop_hover: bool,
+    /// The full-screen visualizer.
+    pub full_screen: FullScreen,
     /// Set after the minimize button is used: whether the window has lost focus since (see
     /// [`ElevenApp::clear_stale_minimized`]).
     minimized_lost_focus: Option<bool>,
@@ -254,6 +258,12 @@ impl ElevenApp {
             // Hidden: engine and media-key events wake the app; this is only a backstop.
             _ if !visible => Duration::from_millis(500),
             PlaybackState::Playing => Duration::from_millis(16),
+            // The bars are still falling, which is hard to miss at this size.
+            _ if self.state.full_screen.is_active()
+                && self.controller.spectrum().1.iter().any(|&peak| peak > 0.0) =>
+            {
+                Duration::from_millis(16)
+            }
             _ => Duration::from_millis(100),
         };
         ctx.request_repaint_after(interval);
@@ -305,6 +315,11 @@ impl ElevenApp {
             // As menus do elsewhere. Also, a click on a see-through part of the window can go to
             // the window behind it.
             Popup::close_all(&ctx);
+        }
+
+        if self.state.full_screen.is_active() {
+            self.show_full_screen(&ctx, ui);
+            return;
         }
 
         let origin = ui.max_rect().min;
@@ -365,6 +380,24 @@ impl ElevenApp {
         }
     }
 
+    /// Draws the visualizer in place of the player. Dialogs that are open come back with the
+    /// player.
+    fn show_full_screen(&mut self, ctx: &Context, ui: &Ui) {
+        let full_screen = &mut self.state.full_screen;
+        let mut actions = full_screen.show(ui, &self.controller, self.look.as_ref());
+        actions.extend(key_actions(ctx, |key, modifiers| {
+            fullscreen::shortcut(key)
+                .or_else(|| shortcut(key, modifiers).filter(|&action| fullscreen::allows(action)))
+        }));
+        self.drag_and_drop(ctx, ui, ui.max_rect());
+        for action in actions {
+            self.apply(ctx, action);
+        }
+        if ctx.input(|i| i.viewport().close_requested()) {
+            self.persist();
+        }
+    }
+
     fn keyboard(&mut self, ctx: &Context) -> Vec<Action> {
         // Text fields and modal dialogs own the keyboard. Other widgets don't: Tab can focus
         // any button, and nothing shows that, so shortcuts would seem dead.
@@ -377,37 +410,13 @@ impl ElevenApp {
         // Except Enter, which presses the focused widget.
         let focused = ctx.memory(|m| m.focused().is_some());
         let list_shown = self.controller.config().show_playlist;
-        ctx.input(|i| {
-            i.events
-                .iter()
-                .filter_map(|e| match e {
-                    Event::Key {
-                        key: Key::Enter, ..
-                    } if focused => None,
-                    Event::Key {
-                        key,
-                        pressed: true,
-                        repeat,
-                        modifiers,
-                        ..
-                    } => {
-                        let action = shortcut(*key, *modifiers)?;
-                        if action == Action::RemoveSelected && !list_shown {
-                            // Nobody can see which rows that would remove.
-                            return None;
-                        }
-                        let repeatable = matches!(
-                            action,
-                            Action::SeekBack
-                                | Action::SeekForward
-                                | Action::VolumeUp
-                                | Action::VolumeDown
-                        );
-                        (!*repeat || repeatable).then_some(action)
-                    }
-                    _ => None,
-                })
-                .collect()
+        key_actions(ctx, |key, modifiers| {
+            if key == Key::Enter && focused {
+                return None;
+            }
+            // Nobody can see which rows `RemoveSelected` would remove from a hidden list.
+            shortcut(key, modifiers)
+                .filter(|&action| action != Action::RemoveSelected || list_shown)
         })
     }
 
@@ -448,6 +457,16 @@ impl ElevenApp {
         // small player has no room for (it can be 116 points high, or 14 when shaded). What it
         // grows by is see-through, except inside a system window frame.
         let mut size = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
+        if self.state.full_screen.is_active() {
+            if self.state.see_through != Some(false) {
+                ctx.send_viewport_cmd(ViewportCommand::Transparent(false));
+                self.state.see_through = Some(false);
+            }
+            if self.state.full_screen.follow(ctx, size) {
+                return;
+            }
+            self.state.last_size = None;
+        }
         let player = size.y;
         let menu = main_window::menu_bottom(ctx, player, cfg.decorations);
         size.y = player.max(menu).max(dialogs::height(&self.state));
@@ -553,6 +572,13 @@ impl ElevenApp {
             Action::ToggleRepeat => c.toggle_repeat(),
             Action::ToggleTimeMode => c.toggle_time_mode(),
             Action::CycleVis => c.cycle_vis_mode(),
+            Action::ToggleFullScreen => {
+                Popup::close_all(ctx);
+                // The slider won't be there to see the button go up.
+                self.state.seek_drag = None;
+                let player = Frame::compute(egui::Pos2::ZERO, self.sections()).size();
+                self.state.full_screen.toggle(ctx, player);
+            }
             Action::ToggleDoubleSize => c.config_mut().double_size ^= true,
             Action::ToggleEqualizer => c.config_mut().show_equalizer ^= true,
             Action::TogglePlaylist => c.config_mut().show_playlist ^= true,
@@ -613,6 +639,39 @@ impl ElevenApp {
             log::warn!("could not save state: {e}");
         }
     }
+}
+
+/// The actions of the keys pressed in this frame, as mapped by `action_of`. Holding a key down
+/// repeats only the ones that go in steps.
+fn key_actions(
+    ctx: &Context,
+    action_of: impl Fn(Key, egui::Modifiers) -> Option<Action>,
+) -> Vec<Action> {
+    ctx.input(|i| {
+        i.events
+            .iter()
+            .filter_map(|e| match e {
+                Event::Key {
+                    key,
+                    pressed: true,
+                    repeat,
+                    modifiers,
+                    ..
+                } => {
+                    let action = action_of(*key, *modifiers)?;
+                    let repeatable = matches!(
+                        action,
+                        Action::SeekBack
+                            | Action::SeekForward
+                            | Action::VolumeUp
+                            | Action::VolumeDown
+                    );
+                    (!*repeat || repeatable).then_some(action)
+                }
+                _ => None,
+            })
+            .collect()
+    })
 }
 
 impl eframe::App for ElevenApp {

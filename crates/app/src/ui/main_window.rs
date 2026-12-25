@@ -201,6 +201,8 @@ pub fn main_menu(ui: &mut Ui, ctl: &mut Controller, actions: &mut Vec<Action>) {
                 ui.close();
             }
         }
+        ui.separator();
+        item(ui, "Full screen", Action::ToggleFullScreen, actions);
     });
     ui.separator();
     item(ui, "Preferences...", Action::Preferences, actions);
