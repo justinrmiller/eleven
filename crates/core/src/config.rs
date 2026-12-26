@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::eq::{EqPreset, EqSettings};
 use crate::files::write_atomically;
 use crate::format::TimeMode;
+use crate::vis::FullScreenVis;
 
 /// What the main-window visualiser draws.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -57,6 +58,8 @@ pub struct Config {
     pub time_mode: TimeMode,
     /// Visualiser mode.
     pub vis_mode: VisMode,
+    /// The full-screen visualizer last used.
+    pub full_screen_vis: FullScreenVis,
     /// Show the equaliser section.
     pub show_equalizer: bool,
     /// Show the playlist section.
@@ -100,6 +103,7 @@ impl Default for Config {
             repeat: false,
             time_mode: TimeMode::Elapsed,
             vis_mode: VisMode::Spectrum,
+            full_screen_vis: FullScreenVis::Bars,
             show_equalizer: true,
             show_playlist: true,
             double_size: false,
@@ -260,6 +264,7 @@ mod tests {
             repeat: true,
             time_mode: TimeMode::Remaining,
             vis_mode: VisMode::Oscilloscope,
+            full_screen_vis: FullScreenVis::PhasePortrait,
             double_size: true,
             output_device: Some("Speakers".into()),
             skin: Some("/skins/base.wsz".into()),

@@ -25,6 +25,9 @@ pub const PEAK_FALL_RATE: f32 = 0.8;
 /// Lowest and highest frequency shown by the analyser.
 const MIN_FREQ: f32 = 50.0;
 const MAX_FREQ: f32 = 16_000.0;
+/// What [`Analyzer::detailed`] adds at the highest frequency, falling to nothing at the lowest.
+/// Music has less energy there, and a longer FFT spreads it over more bins.
+const DETAILED_TREBLE_DB: f32 = 12.0;
 
 /// A spectrum analyser producing smoothed bar levels in `0.0..=1.0`.
 #[derive(Clone)]
@@ -39,6 +42,7 @@ pub struct Analyzer {
     peaks: Vec<f32>,
     hold: Vec<f32>,
     sample_rate: u32,
+    detailed: bool,
 }
 
 impl fmt::Debug for Analyzer {
@@ -81,9 +85,20 @@ impl Analyzer {
             peaks: vec![0.0; bars],
             hold: vec![0.0; bars],
             sample_rate: 0,
+            detailed: false,
         };
         analyzer.set_sample_rate(sample_rate);
         analyzer
+    }
+
+    /// Like [`Analyzer::new`], for many bars: ones that are narrower than an FFT bin get a level
+    /// from in between the bins, where they would otherwise all be the same.
+    #[must_use]
+    pub fn detailed(fft_size: usize, bars: usize, sample_rate: u32) -> Self {
+        Self {
+            detailed: true,
+            ..Self::new(fft_size, bars, sample_rate)
+        }
     }
 
     /// FFT length in samples.
@@ -110,8 +125,7 @@ impl Analyzer {
         #[allow(clippy::cast_precision_loss)]
         let n = self.size as f32;
         let bars = self.levels.len();
-        let hi = MAX_FREQ.min(0.48 * fs);
-        let lo = MIN_FREQ.min(hi / 2.0);
+        let (lo, hi) = Self::range(fs);
         let max_bin = self.size / 2 - 1;
         #[allow(clippy::cast_precision_loss)]
         let edge = |i: usize| lo * (hi / lo).powf(i as f32 / bars as f32);
@@ -125,6 +139,12 @@ impl Analyzer {
                 (first, last)
             })
             .collect();
+    }
+
+    /// Lowest and highest frequency shown at a sample rate.
+    fn range(fs: f32) -> (f32, f32) {
+        let hi = MAX_FREQ.min(0.48 * fs);
+        (MIN_FREQ.min(hi / 2.0), hi)
     }
 
     /// Bar heights in `0.0..=1.0`.
@@ -161,14 +181,32 @@ impl Analyzer {
         // A full-scale sine through a Hann window peaks at |X| = n/4.
         #[allow(clippy::cast_precision_loss)]
         let norm = 4.0 / self.size as f32;
+        #[allow(clippy::cast_precision_loss)]
+        let (fs, bars) = (self.sample_rate as f32, self.bins.len() as f32);
+        let (lo, hi) = Self::range(fs);
         self.bins
             .iter()
-            .map(|&(first, last)| {
-                let mag = self.buffer[first..=last]
+            .enumerate()
+            .map(|(i, &(first, last))| {
+                let mut mag = self.buffer[first..=last]
                     .iter()
                     .map(|c| c.norm())
                     .fold(0.0f32, f32::max);
-                let db = 20.0 * (mag * norm).max(1e-9).log10() + DISPLAY_GAIN_DB;
+                let mut gain = DISPLAY_GAIN_DB;
+                if self.detailed {
+                    #[allow(clippy::cast_precision_loss)]
+                    let middle = (i as f32 + 0.5) / bars;
+                    gain += DETAILED_TREBLE_DB * middle;
+                    if last <= first + 1 {
+                        #[allow(clippy::cast_precision_loss)]
+                        let place = lo * (hi / lo).powf(middle) * self.size as f32 / fs;
+                        #[allow(clippy::cast_possible_truncation, clippy::cast_sign_loss)]
+                        let bin = (place as usize).min(self.size / 2 - 1);
+                        let (a, b) = (self.buffer[bin].norm(), self.buffer[bin + 1].norm());
+                        mag = a + (b - a) * place.fract();
+                    }
+                }
+                let db = 20.0 * (mag * norm).max(1e-9).log10() + gain;
                 ((db - FLOOR_DB) / -FLOOR_DB).clamp(0.0, 1.0)
             })
             .collect()

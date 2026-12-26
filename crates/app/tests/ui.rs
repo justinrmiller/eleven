@@ -1776,3 +1776,45 @@ fn full_screen_from_the_menu_hides_the_idle_pointer() {
     r.point(Pos2::new(510.0, 500.0));
     assert_ne!(cursor(&r), egui::CursorIcon::None);
 }
+
+#[test]
+fn choosing_a_full_screen_visualizer() {
+    use eleven_core::FullScreenVis;
+    let mut r = rig(1);
+    let chosen = |r: &Rig| r.app().controller.config().full_screen_vis;
+    // In the player these keys do nothing.
+    r.key(Key::Num3);
+    assert_eq!(chosen(&r), FullScreenVis::Bars);
+    assert!(r.app().controller.full_vis().is_none());
+    r.play_100_seconds();
+    r.key(Key::F);
+    r.window_is(true, vec2(1920.0, 1080.0));
+    for expected in FullScreenVis::ALL {
+        assert_eq!(chosen(&r), expected);
+        r.backend.lock().unwrap().vis =
+            (0..4_096_u16).map(|i| (f32::from(i) * 0.1).sin()).collect();
+        r.harness.run_steps(3);
+        assert!(!r.app().controller.full_vis().unwrap().is_silent());
+        r.key(Key::Space);
+    }
+    assert_eq!(chosen(&r), FullScreenVis::Bars);
+    r.key_mod(Modifiers::SHIFT, Key::Space);
+    assert_eq!(chosen(&r), FullScreenVis::Warp);
+    r.key(Key::Num8);
+    assert_eq!(chosen(&r), FullScreenVis::Fire);
+
+    // Some time after the sound has gone, the picture stands still.
+    r.key(Key::V);
+    r.harness.run_steps(60);
+    assert!(r.app().state.full_screen.is_moving());
+    r.harness.run_steps(400);
+    assert!(!r.app().state.full_screen.is_moving());
+
+    r.key(Key::Escape);
+    r.window_is(false, vec2(275.0, 398.0));
+    r.settle();
+    assert!(
+        r.app().controller.full_vis().is_none(),
+        "no work in the player"
+    );
+}

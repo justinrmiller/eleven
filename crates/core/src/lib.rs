@@ -22,12 +22,14 @@ pub mod icy;
 pub mod playlist;
 pub mod playlist_io;
 pub mod state;
+pub mod vis;
 
 pub use config::{Config, VisMode};
 pub use eq::{EqPreset, EqSettings};
 pub use format::TimeMode;
 pub use playlist::{Entry, EntryId, Location, Playlist, SelectMode, SortKey};
 pub use state::{PlaybackState, PlayerEvent, TrackInfo};
+pub use vis::{FullScreenVis, VisAnalysis};
 
 /// File extensions (lower-case) the player will add from folders and drops.
 pub const AUDIO_EXTENSIONS: &[&str] = &[

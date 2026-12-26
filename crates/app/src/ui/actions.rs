@@ -1,6 +1,7 @@
 //! User intents produced by buttons, menus and keyboard shortcuts, and the key map.
 
 use egui::{Key, Modifiers};
+use eleven_core::FullScreenVis;
 
 /// Something the user asked for that the app (not just the controller) must handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -51,6 +52,12 @@ pub enum Action {
     CycleVis,
     /// Show the visualizer on the full screen, or go back to the player.
     ToggleFullScreen,
+    /// Choose a full-screen visualizer.
+    ShowVisualizer(FullScreenVis),
+    /// Go to the next full-screen visualizer.
+    NextVisualizer,
+    /// Go to the previous full-screen visualizer.
+    PreviousVisualizer,
     /// Open preferences.
     Preferences,
     /// Open the skin browser.
@@ -133,6 +140,7 @@ pub const SHORTCUTS: &[(&str, &str)] = &[
     ("Up / Down", "Volume"),
     ("S / R", "Shuffle / Repeat"),
     ("F", "Full-screen visualizer"),
+    ("1 - 0 / Space", "Choose one / Next (full screen)"),
     ("Alt+G / Alt+E", "Equalizer / Playlist"),
     ("Ctrl+D", "Double size"),
     ("Ctrl+W", "Shade"),

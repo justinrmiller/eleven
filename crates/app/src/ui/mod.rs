@@ -16,6 +16,7 @@ pub mod look;
 pub mod main_window;
 pub mod playlist;
 pub mod skin_look;
+pub mod visualizers;
 pub mod widgets;
 
 use std::path::PathBuf;
@@ -248,6 +249,8 @@ impl ElevenApp {
             .last_time
             .map_or(0.0, |t| (now - t).clamp(0.0, 0.25) as f32);
         self.last_time = Some(now);
+        self.controller
+            .set_full_vis(self.state.full_screen.is_active());
         self.controller.update(dt);
         if let Some((request, paths)) = self.chooser.poll() {
             self.files_chosen(ctx, request, paths);
@@ -258,12 +261,7 @@ impl ElevenApp {
             // Hidden: engine and media-key events wake the app; this is only a backstop.
             _ if !visible => Duration::from_millis(500),
             PlaybackState::Playing => Duration::from_millis(16),
-            // The bars are still falling, which is hard to miss at this size.
-            _ if self.state.full_screen.is_active()
-                && self.controller.spectrum().1.iter().any(|&peak| peak > 0.0) =>
-            {
-                Duration::from_millis(16)
-            }
+            _ if self.state.full_screen.is_moving() => Duration::from_millis(16),
             _ => Duration::from_millis(100),
         };
         ctx.request_repaint_after(interval);
@@ -386,7 +384,7 @@ impl ElevenApp {
         let full_screen = &mut self.state.full_screen;
         let mut actions = full_screen.show(ui, &self.controller, self.look.as_ref());
         actions.extend(key_actions(ctx, |key, modifiers| {
-            fullscreen::shortcut(key)
+            fullscreen::shortcut(key, modifiers)
                 .or_else(|| shortcut(key, modifiers).filter(|&action| fullscreen::allows(action)))
         }));
         self.drag_and_drop(ctx, ui, ui.max_rect());
@@ -572,6 +570,12 @@ impl ElevenApp {
             Action::ToggleRepeat => c.toggle_repeat(),
             Action::ToggleTimeMode => c.toggle_time_mode(),
             Action::CycleVis => c.cycle_vis_mode(),
+            Action::ShowVisualizer(which) => c.config_mut().full_screen_vis = which,
+            Action::NextVisualizer | Action::PreviousVisualizer => {
+                let config = c.config_mut();
+                let forward = action == Action::NextVisualizer;
+                config.full_screen_vis = config.full_screen_vis.neighbour(forward);
+            }
             Action::ToggleFullScreen => {
                 Popup::close_all(ctx);
                 // The slider won't be there to see the button go up.

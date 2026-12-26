@@ -6,13 +6,15 @@
 
 use egui::text::{LayoutJob, TextWrapping};
 use egui::{
-    Align2, Color32, Context, CursorIcon, Event, FontId, Id, Key, Painter, Rect, Sense, Ui, Vec2,
-    ViewportCommand, WidgetInfo, pos2, vec2,
+    Align2, Color32, Context, CursorIcon, Event, FontId, Id, Key, Modifiers, Painter, Rect, Sense,
+    Ui, Vec2, ViewportCommand, WidgetInfo, vec2,
 };
 
 use super::actions::Action;
-use super::look::{Look, VisColors};
+use super::look::Look;
+use super::visualizers::{self, Scene, Visualizer};
 use crate::controller::Controller;
+use eleven_core::{FullScreenVis, PlaybackState};
 
 /// How long the title and the pointer stay after the mouse moved or the title changed, in seconds.
 pub const TITLE_SECS: f64 = 2.5;
@@ -21,8 +23,9 @@ const FADE_SECS: f64 = 0.5;
 /// How long the window's size has to stay the same, after leaving full screen, before it is taken
 /// to be the final one.
 pub const SETTLE_SECS: f64 = 1.0;
-/// Rows of a bar, one for each colour of the palette.
-const ROWS: usize = 16;
+/// How long the picture goes on moving after the sound has faded out, in seconds: until trails and
+/// flames are gone.
+pub const STILL_AFTER_SECS: f32 = 4.0;
 
 /// Where the window is between the player and full screen.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
@@ -43,6 +46,10 @@ pub struct FullScreen {
     /// The title last seen, and when it changed or the mouse moved.
     title: String,
     woken_at: f64,
+    /// The visualizer on show.
+    running: Option<(FullScreenVis, Box<dyn Visualizer>)>,
+    /// For how long there has been no sound.
+    quiet_secs: f32,
 }
 
 impl FullScreen {
@@ -50,6 +57,12 @@ impl FullScreen {
     #[must_use]
     pub fn is_active(&self) -> bool {
         self.phase != Phase::Off
+    }
+
+    /// Whether the picture is moving, and needs drawing at the full rate.
+    #[must_use]
+    pub fn is_moving(&self) -> bool {
+        self.is_active() && self.quiet_secs < STILL_AFTER_SECS
     }
 
     /// Goes to full screen, or back. `player` is the size of the player.
@@ -72,6 +85,7 @@ impl FullScreen {
         }
         self.phase = Phase::On { confirmed: false };
         self.woken_at = ctx.input(|i| i.time);
+        self.quiet_secs = 0.0;
     }
 
     fn start_leaving(&mut self, ctx: &Context) {
@@ -104,6 +118,7 @@ impl FullScreen {
                 if reported != Some(true) && (is_player || now - *since >= SETTLE_SECS) {
                     ctx.send_viewport_cmd(ViewportCommand::Resizable(false));
                     self.phase = Phase::Off;
+                    self.running = None;
                 }
             }
         }
@@ -132,13 +147,36 @@ impl FullScreen {
         let painter = ui.painter();
         let colors = look.vis_colors();
         painter.rect_filled(screen, 0.0, colors.background);
-        let (levels, peaks) = ctl.spectrum();
-        spectrum_bars(painter, screen, levels, peaks, &colors);
-
-        let (now, moved) = ctx.input(|i| {
+        let (now, dt, moved) = ctx.input(|i| {
             let moved = |e: &Event| matches!(e, Event::PointerMoved(_) | Event::MouseMoved(_));
-            (i.time, i.events.iter().any(moved))
+            (
+                i.time,
+                i.stable_dt.clamp(0.0, 0.1),
+                i.events.iter().any(moved),
+            )
         });
+        let which = ctl.config().full_screen_vis;
+        if self
+            .running
+            .as_ref()
+            .is_none_or(|(shown, _)| *shown != which)
+        {
+            self.running = Some((which, visualizers::create(which)));
+            self.woken_at = now;
+            self.quiet_secs = 0.0;
+        }
+        if let (Some((_, visualizer)), Some(audio)) = (&mut self.running, ctl.full_vis()) {
+            let silent = ctl.state() != PlaybackState::Playing && audio.is_silent();
+            self.quiet_secs = if silent { self.quiet_secs + dt } else { 0.0 };
+            let still = self.quiet_secs >= STILL_AFTER_SECS;
+            let scene = Scene {
+                audio,
+                colors: &colors,
+                dt: if still { 0.0 } else { dt },
+            };
+            visualizer.draw(painter, screen, &scene);
+        }
+
         let title = ctl.title_text();
         if moved || title != self.title {
             self.woken_at = now;
@@ -146,7 +184,7 @@ impl FullScreen {
         }
         let opacity = self.title_opacity(now);
         if opacity > 0.0 {
-            draw_title(painter, screen, &self.title, opacity);
+            draw_title(painter, screen, &self.title, which, opacity);
         } else {
             ctx.set_cursor_icon(CursorIcon::None);
         }
@@ -164,6 +202,9 @@ pub fn allows(action: Action) -> bool {
     matches!(
         action,
         Action::ToggleFullScreen
+            | Action::ShowVisualizer(_)
+            | Action::NextVisualizer
+            | Action::PreviousVisualizer
             | Action::Previous
             | Action::Play
             | Action::Pause
@@ -181,12 +222,33 @@ pub fn allows(action: Action) -> bool {
 
 /// What a key does in full screen, on top of the shortcuts that [`allows`] lets through.
 #[must_use]
-pub fn shortcut(key: Key) -> Option<Action> {
-    (key == Key::Escape).then_some(Action::ToggleFullScreen)
+pub fn shortcut(key: Key, modifiers: Modifiers) -> Option<Action> {
+    if key == Key::Space && modifiers == Modifiers::SHIFT {
+        return Some(Action::PreviousVisualizer);
+    }
+    if modifiers.any() {
+        return None;
+    }
+    let number = match key {
+        Key::Escape => return Some(Action::ToggleFullScreen),
+        Key::Space => return Some(Action::NextVisualizer),
+        Key::Num1 => 0,
+        Key::Num2 => 1,
+        Key::Num3 => 2,
+        Key::Num4 => 3,
+        Key::Num5 => 4,
+        Key::Num6 => 5,
+        Key::Num7 => 6,
+        Key::Num8 => 7,
+        Key::Num9 => 8,
+        Key::Num0 => 9,
+        _ => return None,
+    };
+    Some(Action::ShowVisualizer(FullScreenVis::ALL[number]))
 }
 
-/// The track's title and how to leave, in the bottom left corner.
-fn draw_title(painter: &Painter, screen: Rect, title: &str, opacity: f32) {
+/// The track's title, the visualizer's name and the keys, in the bottom left corner.
+fn draw_title(painter: &Painter, screen: Rect, title: &str, which: FullScreenVis, opacity: f32) {
     let size = (screen.height() / 32.0).clamp(12.0, 40.0);
     let margin = size;
     let mut job = LayoutJob::simple_singleline(
@@ -202,47 +264,13 @@ fn draw_title(painter: &Painter, screen: Rect, title: &str, opacity: f32) {
     painter.text(
         hint_at,
         Align2::LEFT_BOTTOM,
-        "F or Esc: back to the player",
+        format!(
+            "{}   |   1-0, Space: change   |   F or Esc: back to the player",
+            which.label()
+        ),
         FontId::proportional(0.6 * size),
         Color32::from_gray(170).gamma_multiply(opacity),
     );
-}
-
-/// Spectrum bars with peak markers, standing on their own reflection.
-fn spectrum_bars(p: &Painter, screen: Rect, levels: &[f32], peaks: &[f32], colors: &VisColors) {
-    let area = screen.shrink2(vec2(0.04 * screen.width(), 0.0));
-    let floor = screen.top() + 0.72 * screen.height();
-    let height = 0.62 * screen.height();
-    let reflected = 0.35;
-    let row_height = height / ROWS as f32;
-    let step = area.width() / levels.len().max(1) as f32;
-    let (width, lit_height) = (0.82 * step, 0.8 * row_height);
-    for (i, (&level, &peak)) in levels.iter().zip(peaks).enumerate() {
-        let x = area.left() + i as f32 * step + (step - width) / 2.0;
-        // From `low` to `high` above the floor, and mirrored and squashed below it.
-        let block = |low: f32, high: f32, color: Color32| {
-            let above = Rect::from_min_max(pos2(x, floor - high), pos2(x + width, floor - low));
-            p.rect_filled(above, 0.0, color);
-            let fade = 0.3 * (1.0 - low / height).max(0.0);
-            let below = Rect::from_min_max(
-                pos2(x, floor + reflected * low),
-                pos2(x + width, floor + reflected * high),
-            );
-            p.rect_filled(below, 0.0, color.gamma_multiply(fade));
-        };
-        let top = level.clamp(0.0, 1.0) * height;
-        for (row, &color) in colors.bars.iter().enumerate() {
-            let low = row as f32 * row_height;
-            if low >= top {
-                break;
-            }
-            block(low, top.min(low + lit_height), color);
-        }
-        if peak > 0.01 {
-            let low = peak.min(1.0) * height;
-            block(low, low + 0.2 * row_height, colors.peak);
-        }
-    }
 }
 
 #[cfg(test)]
@@ -268,7 +296,21 @@ mod tests {
         assert!(allows(Action::ToggleFullScreen));
         assert!(!allows(Action::JumpToFile) && !allows(Action::RemoveSelected));
         assert!(!allows(Action::ToggleDoubleSize));
-        assert_eq!(shortcut(Key::Escape), Some(Action::ToggleFullScreen));
-        assert_eq!(shortcut(Key::A), None);
+    }
+
+    #[test]
+    fn keys() {
+        let plain = |key| shortcut(key, Modifiers::NONE);
+        assert_eq!(plain(Key::Escape), Some(Action::ToggleFullScreen));
+        assert_eq!(plain(Key::Space), Some(Action::NextVisualizer));
+        assert_eq!(
+            shortcut(Key::Space, Modifiers::SHIFT),
+            Some(Action::PreviousVisualizer)
+        );
+        let show = Action::ShowVisualizer;
+        assert_eq!(plain(Key::Num1), Some(show(FullScreenVis::Bars)));
+        assert_eq!(plain(Key::Num0), Some(show(FullScreenVis::Warp)));
+        assert_eq!(plain(Key::A), None);
+        assert_eq!(shortcut(Key::Num1, Modifiers::ALT), None);
     }
 }

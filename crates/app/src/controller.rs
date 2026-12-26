@@ -17,7 +17,7 @@ use eleven_core::playlist::{Entry, SortKey};
 use eleven_core::playlist_io::{self, PlaylistItem};
 use eleven_core::{
     Config, EntryId, Location, PlaybackState, PlayerEvent, Playlist, SelectMode, TrackInfo,
-    VisMode, is_audio_path,
+    VisAnalysis, VisMode, is_audio_path,
 };
 
 use crate::backend::{Backend, MediaCommand, MediaControls, TagReader};
@@ -115,6 +115,8 @@ pub struct Controller {
     media: Box<dyn MediaControls>,
     persistence: Persistence,
     analyzer: Analyzer,
+    /// The detailed analysis, while the full-screen visualizer needs it.
+    full_vis: Option<VisAnalysis>,
     /// The latest visualiser samples, oldest first, and for how long none have come in.
     vis_history: Vec<f32>,
     vis_idle: f32,
@@ -164,6 +166,7 @@ impl Controller {
             media,
             persistence,
             analyzer: Analyzer::default(),
+            full_vis: None,
             vis_history: Vec::new(),
             vis_idle: 0.0,
             scope: vec![0.0; SCOPE_POINTS],
@@ -321,6 +324,21 @@ impl Controller {
         (self.analyzer.levels(), self.analyzer.peaks())
     }
 
+    /// Turns the detailed analysis for the full-screen visualizer on or off.
+    pub fn set_full_vis(&mut self, on: bool) {
+        if !on {
+            self.full_vis = None;
+        } else if self.full_vis.is_none() {
+            self.full_vis = Some(VisAnalysis::new(self.backend.output_rate()));
+        }
+    }
+
+    /// The detailed analysis, if it is on.
+    #[must_use]
+    pub fn full_vis(&self) -> Option<&VisAnalysis> {
+        self.full_vis.as_ref()
+    }
+
     /// Oscilloscope samples (`-1.0..=1.0`).
     #[must_use]
     pub fn scope(&self) -> &[f32] {
@@ -397,7 +415,11 @@ impl Controller {
         } else {
             self.vis_idle += dt;
         }
-        let keep = self.analyzer.fft_size().max(SCOPE_POINTS * 4);
+        let full = self
+            .full_vis
+            .as_ref()
+            .map_or(0, VisAnalysis::samples_needed);
+        let keep = self.analyzer.fft_size().max(SCOPE_POINTS * 4).max(full);
         let extra = self.vis_history.len().saturating_sub(keep);
         self.vis_history.drain(..extra);
         // Sound cards take audio in blocks, often less than once per frame. In between, the
@@ -407,11 +429,17 @@ impl Controller {
             // The visualiser tap runs after resampling, at the device rate.
             self.analyzer.set_sample_rate(self.backend.output_rate());
             self.analyzer.update(&self.vis_history, dt);
+            if let Some(full) = &mut self.full_vis {
+                full.update(&self.vis_history, self.backend.output_rate(), dt);
+            }
             let tail = self.vis_history.len().saturating_sub(SCOPE_POINTS * 4);
             self.scope = oscilloscope(&self.vis_history[tail..], SCOPE_POINTS);
         } else {
             self.vis_history.clear();
             self.analyzer.decay(dt);
+            if let Some(full) = &mut self.full_vis {
+                full.decay(dt);
+            }
             for s in &mut self.scope {
                 *s *= 0.8;
             }
