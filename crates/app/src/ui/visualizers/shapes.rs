@@ -5,7 +5,7 @@ use std::f32::consts::TAU;
 
 use egui::{Color32, Mesh, Painter, Pos2, Rect, Shape, Stroke, Vec2, pos2, vec2};
 
-use super::{Scene, Visualizer, approach, glow, level_color};
+use super::{Scene, Steps, Visualizer, approach, glow, level_color};
 
 /// Rows of a bar, one for each colour of the palette.
 const ROWS: usize = 16;
@@ -447,5 +447,208 @@ impl Visualizer for Ridges {
             p.add(hidden);
             p.add(lit);
         }
+    }
+}
+
+/// A point or direction in space: right, down and away from the viewer.
+type Vec3 = [f32; 3];
+
+fn add(a: Vec3, b: Vec3, times: f32) -> Vec3 {
+    [0, 1, 2].map(|i| a[i] + b[i] * times)
+}
+
+fn length(a: Vec3) -> f32 {
+    a.iter().map(|x| x * x).sum::<f32>().sqrt()
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Particle {
+    at: Vec3,
+    velocity: Vec3,
+    /// Which band moves it, `0.0..=1.0`.
+    band: f32,
+}
+
+/// Swarms of particles in space. Each swarm follows a leader that nobody sees. A particle keeps
+/// further away from it the louder its band is, and beats scatter them all.
+#[derive(Debug)]
+pub struct Swarm {
+    particles: Vec<Particle>,
+    steps: Steps,
+    time: f32,
+    turn: f32,
+    last_beat: f32,
+    random: fastrand::Rng,
+}
+
+impl Default for Swarm {
+    fn default() -> Self {
+        let mut random = fastrand::Rng::with_seed(7);
+        let particles = (0..Self::COUNT)
+            .map(|_| Particle {
+                at: [0; 3].map(|_| random.f32() * 1.6 - 0.8),
+                velocity: [0.0; 3],
+                band: random.f32(),
+            })
+            .collect();
+        Self {
+            particles,
+            steps: Steps::default(),
+            time: 0.0,
+            turn: 0.0,
+            last_beat: 0.0,
+            random,
+        }
+    }
+}
+
+impl Swarm {
+    const COUNT: usize = 14_000;
+    const LEADERS: usize = 5;
+    const PER_SECOND: f32 = 60.0;
+
+    /// Where the leaders are: each on a winding path of its own.
+    fn leaders(time: f32) -> [Vec3; Self::LEADERS] {
+        std::array::from_fn(|i| {
+            let i = i as f32;
+            let t = time * 0.5 + i * TAU / Self::LEADERS as f32;
+            [
+                0.62 * (t + 0.3 * i).sin(),
+                0.20 * (1.31 * t + i).sin(),
+                0.45 * (0.83 * t + 2.0 * i).cos(),
+            ]
+        })
+    }
+
+    fn step(&mut self, scene: &Scene<'_>) {
+        let dt = 1.0 / Self::PER_SECOND;
+        let audio = scene.audio;
+        // Loud music also makes them quicker.
+        self.time += dt * (0.35 + 1.4 * audio.bass());
+        self.turn = (self.turn + dt * (0.08 + 0.25 * audio.mid())) % TAU;
+        let burst = if audio.beat() > self.last_beat {
+            0.8
+        } else {
+            0.0
+        };
+        self.last_beat = audio.beat();
+        let leaders = Self::leaders(self.time);
+        let drag = 1.0 - approach(1.6, dt);
+        let t = self.time;
+        for (i, particle) in self.particles.iter_mut().enumerate() {
+            let away = add(particle.at, leaders[i % Self::LEADERS], -1.0);
+            let distance = length(away).max(0.01);
+            let level = audio.level_at(particle.band);
+            // Like a spring to a shell around the leader.
+            let wanted = 0.03 + 0.30 * level * level;
+            let pull = -20.0 * (distance - wanted);
+            let kick = burst * (0.4 + 0.6 * self.random.f32());
+            let mut velocity = add(particle.velocity, away, (pull * dt + kick) / distance);
+            // Around the leader, slowly enough for the spring to hold them, and with a wind that
+            // changes from place to place.
+            let around = [-away[2], 0.4 * away[0], away[0]];
+            velocity = add(velocity, around, 3.0 * dt);
+            let [x, y, z] = particle.at.map(|x| 5.0 * x);
+            let wind = [(y + t).sin(), (z - 1.3 * t).sin(), (x + 0.7 * t).sin()];
+            velocity = add(velocity, wind, (0.5 + 1.8 * level) * dt);
+            particle.velocity = velocity.map(|v| v * drag);
+            particle.at = add(particle.at, particle.velocity, dt);
+        }
+    }
+}
+
+impl Visualizer for Swarm {
+    fn draw(&mut self, p: &Painter, screen: Rect, scene: &Scene<'_>) {
+        /// How far the viewer is from the middle.
+        const VIEWER: f32 = 2.4;
+        for _ in 0..self.steps.due(scene.dt, Self::PER_SECOND) {
+            self.step(scene);
+        }
+        let (sin, cos) = self.turn.sin_cos();
+        let (center, u) = (screen.center(), unit(screen));
+        let zoom = vec2(
+            0.56 * screen.width().min(2.0 * screen.height()),
+            screen.size().min_elem(),
+        );
+        // The time since the last step, for smooth movement at any frame rate.
+        let ahead = self.steps.left / Self::PER_SECOND;
+        let mut mesh = Mesh::default();
+        for particle in &self.particles {
+            // Where it is on the screen this many seconds from now, and how near.
+            let project = |seconds: f32| {
+                let [x, y, z] = add(particle.at, particle.velocity, seconds);
+                let (x, z) = (x * cos - z * sin, x * sin + z * cos);
+                let near = VIEWER / (VIEWER + z);
+                (center + vec2(x, y) * near * zoom, near)
+            };
+            let (at, near) = project(ahead);
+            // Behind the viewer, or in their face.
+            if !(0.0..6.0).contains(&near) {
+                continue;
+            }
+
+            if !screen.contains(at) {
+                continue;
+            }
+            let level = scene.audio.level_at(particle.band);
+            let speed = length(particle.velocity);
+            let color = level_color(scene.colors, 0.60 * level + 0.30 * speed);
+            let color = color.lerp_to_gamma(scene.colors.peak, (0.3 * speed - 0.4).clamp(0.0, 0.5));
+            let light = glow(
+                color,
+                (0.5 * near * near).clamp(0.12, 0.8) * (0.7 + 0.5 * level),
+            );
+            let radius = (1.7 * u * near.powi(2)).max(0.7);
+            // A dot with a tail that shows where it came from.
+            let (tail, _) = project(ahead - 0.008);
+            let along = (at - tail).normalized();
+            let along = if along == Vec2::ZERO { Vec2::X } else { along } * radius;
+            let corners = [
+                (at + along, light),
+                (at + along.rot90(), light),
+                (tail - along, Color32::TRANSPARENT),
+                (at - along.rot90(), light),
+            ];
+            quad(&mut mesh, corners);
+        }
+        p.add(mesh);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::ui::builtin::Builtin;
+    use crate::ui::look::Look as _;
+    use eleven_core::VisAnalysis;
+
+    #[test]
+    fn the_swarm_grows_with_the_music_and_stays_in_view() {
+        let colors = Builtin.vis_colors();
+        let mut swarm = Swarm::default();
+        let mut run = |audio: &VisAnalysis| {
+            for _ in 0..600 {
+                swarm.step(&Scene {
+                    audio,
+                    colors: &colors,
+                    dt: 1.0 / 60.0,
+                });
+            }
+            let leaders = Swarm::leaders(swarm.time);
+            let distance = |(i, p): (usize, &Particle)| {
+                assert!(length(p.at) < 3.0, "{p:?} got away");
+                length(add(p.at, leaders[i % Swarm::LEADERS], -1.0))
+            };
+            let all = swarm.particles.iter().enumerate();
+            all.map(distance).sum::<f32>() / Swarm::COUNT as f32
+        };
+        let quiet = run(&VisAnalysis::default());
+        // Every band at once.
+        let mut loud = VisAnalysis::default();
+        let mut click = vec![0.0; 4_096];
+        click[2_048] = 300.0;
+        loud.update(&click, 44_100, 0.0);
+        let loud = run(&loud);
+        assert!(loud > 1.3 * quiet, "{quiet} -> {loud}");
     }
 }

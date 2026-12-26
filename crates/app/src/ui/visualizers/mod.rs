@@ -38,10 +38,27 @@ pub fn create(which: FullScreenVis) -> Box<dyn Visualizer> {
         FullScreenVis::PhasePortrait => Box::new(shapes::PhasePortrait::default()),
         FullScreenVis::Starfield => Box::new(shapes::Starfield::default()),
         FullScreenVis::Ridges => Box::new(shapes::Ridges::default()),
-        FullScreenVis::Waterfall => Box::new(pixels::Waterfall::default()),
+        FullScreenVis::Swarm => Box::new(shapes::Swarm::default()),
         FullScreenVis::Fire => Box::new(pixels::Fire::default()),
         FullScreenVis::Tunnel => Box::new(pixels::Tunnel::default()),
         FullScreenVis::Warp => Box::new(pixels::Warp::default()),
+    }
+}
+
+/// Counts out steps of a fixed length, so that a picture moves alike at any frame rate.
+#[derive(Debug, Default)]
+struct Steps {
+    left: f32,
+}
+
+impl Steps {
+    /// How many steps are due after `dt` seconds. A slow computer skips some rather than falling
+    /// further behind.
+    fn due(&mut self, dt: f32, per_second: f32) -> usize {
+        self.left += dt * per_second;
+        let due = self.left.floor();
+        self.left -= due;
+        (due as usize).min(4)
     }
 }
 
@@ -210,6 +227,19 @@ mod tests {
             let mean = total / 240.0;
             println!("{which:?}: mean {mean:.2} ms, worst {worst:.2} ms, {vertices} vertices");
         }
+    }
+
+    #[test]
+    fn steps_do_not_depend_on_the_frame_rate() {
+        let count = |fps: u16| {
+            let mut steps = Steps::default();
+            let dt = 1.0 / f32::from(fps);
+            (0..fps).map(|_| steps.due(dt, 60.0)).sum::<usize>()
+        };
+        for fps in [30, 60, 144] {
+            assert!((59..=60).contains(&count(fps)), "{fps}: {}", count(fps));
+        }
+        assert_eq!(Steps::default().due(5.0, 60.0), 4, "it does not catch up");
     }
 
     #[test]

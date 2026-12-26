@@ -9,7 +9,7 @@ It goes to eleven.
 
 - **Classic layout.** Main window, 10-band equalizer and playlist editor, docked in one 275-pixel-wide window. Each section can be shown or hidden. Also double size, shade mode, always-on-top, and a custom title bar you drag to move the window.
 - **Main window.** 7-segment clock (click it to switch between elapsed and remaining), scrolling title, kbps/kHz and mono/stereo indicators, spectrum analyzer or oscilloscope (click it to cycle), seek bar, volume and balance sliders. The O/A/I/D/V clutterbar opens the options menu and toggles always-on-top, file info, double size and the visualizer mode.
-- **Full-screen visualizer.** Press `F` for one of ten, in the colours of the current skin: spectrum bars, oscilloscope, radial spectrum, phase portrait, starfield, ridge lines, waterfall, fire, tunnel and warp. The track's title shows when it changes or the mouse moves.
+- **Full-screen visualizer.** Press `F` for one of ten, in the colours of the current skin: spectrum bars, oscilloscope, radial spectrum, phase portrait, starfield, ridge lines, particle swarm, fire, tunnel and warp. The track's title shows when it changes or the mouse moves.
 
   ![The ten full-screen visualizers](docs/visualizers.jpg)
 

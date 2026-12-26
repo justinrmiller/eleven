@@ -5,9 +5,8 @@ use std::f32::consts::TAU;
 use std::fmt;
 
 use egui::{Color32, ColorImage, Painter, Rect, TextureHandle, TextureOptions, pos2, vec2};
-use eleven_core::vis::BANDS;
 
-use super::{Scene, Visualizer, approach, level_palette, palette};
+use super::{Scene, Steps, Visualizer, approach, level_palette, palette};
 
 /// A texture that is drawn over the screen.
 #[derive(Default)]
@@ -47,80 +46,6 @@ fn picture_size(screen: Rect, pixels: f32) -> [usize; 2] {
     let shape = (screen.width() / screen.height().max(1.0)).clamp(0.25, 4.0);
     let width = (pixels * shape).sqrt().round();
     [width as usize, (width / shape).round() as usize]
-}
-
-/// Counts out steps of a fixed length, so that a picture moves alike at any frame rate.
-#[derive(Debug, Default)]
-struct Steps {
-    left: f32,
-}
-
-impl Steps {
-    /// How many steps are due after `dt` seconds. A slow computer skips some rather than falling
-    /// further behind.
-    fn due(&mut self, dt: f32, per_second: f32) -> usize {
-        self.left += dt * per_second;
-        let due = self.left.floor();
-        self.left -= due;
-        (due as usize).min(4)
-    }
-}
-
-/// The spectrum's history as colours: time from left to right, and frequency upwards.
-#[derive(Debug, Default)]
-pub struct Waterfall {
-    canvas: Canvas,
-    /// The columns go round: the next one replaces the oldest.
-    next: usize,
-    steps: Steps,
-}
-
-impl Waterfall {
-    const COLUMNS: usize = 480;
-    const PER_SECOND: f32 = 48.0;
-}
-
-impl Visualizer for Waterfall {
-    fn draw(&mut self, p: &Painter, screen: Rect, scene: &Scene<'_>) {
-        let options = TextureOptions::LINEAR;
-        let texture = self.canvas.texture.get_or_insert_with(|| {
-            let empty = ColorImage::filled([Self::COLUMNS, BANDS], scene.colors.background);
-            p.ctx().load_texture("waterfall", empty, options)
-        });
-        let due = self.steps.due(scene.dt, Self::PER_SECOND);
-        if due > 0 {
-            let palette = level_palette(scene.colors);
-            let colors = scene.audio.levels().iter().rev();
-            let column: Vec<Color32> = colors
-                .map(|&l| palette[(l.powf(1.7) * 255.0) as usize])
-                .collect();
-            for _ in 0..due {
-                let image = ColorImage::new([1, BANDS], column.clone());
-                texture.set_partial([self.next, 0], image, options);
-                self.next = (self.next + 1) % Self::COLUMNS;
-            }
-        }
-        // The oldest columns, up to the end of the texture, and then the ones from its start.
-        // Half a column off the edges, where the other side would shine through.
-        let columns = Self::COLUMNS as f32;
-        let width = screen.width() / (columns - 1.0);
-        let left = screen.left() - self.steps.left * width;
-        let split = columns - self.next as f32;
-        for (from, to, first) in [(0.0, split, self.next as f32), (split, columns, 0.0)] {
-            if to <= from {
-                continue;
-            }
-            let at = Rect::from_min_max(
-                pos2(left + from * width, screen.top()),
-                pos2(left + to * width, screen.bottom()),
-            );
-            let uv = Rect::from_min_max(
-                pos2((first + 0.5) / columns, 0.0),
-                pos2((first + to - from - 0.5) / columns, 1.0),
-            );
-            p.image(texture.id(), at, uv, Color32::WHITE);
-        }
-    }
 }
 
 /// Flames that the spectrum feeds, in the way of old demos and DOOM: every pixel takes the heat
@@ -433,19 +358,6 @@ mod tests {
             let [w, h] = size(w, h);
             assert!(w >= 100 && h >= 100, "{w} x {h}");
         }
-    }
-
-    #[test]
-    fn steps_do_not_depend_on_the_frame_rate() {
-        let count = |fps: u16| {
-            let mut steps = Steps::default();
-            let dt = 1.0 / f32::from(fps);
-            (0..fps).map(|_| steps.due(dt, 60.0)).sum::<usize>()
-        };
-        for fps in [30, 60, 144] {
-            assert!((59..=60).contains(&count(fps)), "{fps}: {}", count(fps));
-        }
-        assert_eq!(Steps::default().due(5.0, 60.0), 4, "it does not catch up");
     }
 
     #[test]

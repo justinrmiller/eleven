@@ -294,6 +294,13 @@ mod tests {
     }
 
     #[test]
+    fn a_replaced_visualizer_does_not_lose_the_settings() {
+        let c = Config::from_toml("volume = 0.5\nfull_screen_vis = \"waterfall\"\n").unwrap();
+        assert_eq!(c.full_screen_vis, FullScreenVis::Swarm);
+        assert!(c.to_toml().unwrap().contains("\"swarm\""));
+    }
+
+    #[test]
     fn values_are_sanitised() {
         let c = Config::from_toml(
             "volume = 7.0\nbalance = -3.0\nplaylist_rows = 1000\n\

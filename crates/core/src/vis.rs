@@ -34,8 +34,9 @@ pub enum FullScreenVis {
     Starfield,
     /// The spectrum's history as lines that recede into the distance.
     Ridges,
-    /// The spectrum's history as colours.
-    Waterfall,
+    /// A swarm of particles in space. (Another visualizer had this place for a while.)
+    #[serde(alias = "waterfall")]
+    Swarm,
     /// Flames that the spectrum feeds.
     Fire,
     /// Flying through a tunnel.
@@ -53,7 +54,7 @@ impl FullScreenVis {
         Self::PhasePortrait,
         Self::Starfield,
         Self::Ridges,
-        Self::Waterfall,
+        Self::Swarm,
         Self::Fire,
         Self::Tunnel,
         Self::Warp,
@@ -69,7 +70,7 @@ impl FullScreenVis {
             Self::PhasePortrait => "Phase portrait",
             Self::Starfield => "Starfield",
             Self::Ridges => "Ridge lines",
-            Self::Waterfall => "Waterfall",
+            Self::Swarm => "Particle swarm",
             Self::Fire => "Fire",
             Self::Tunnel => "Tunnel",
             Self::Warp => "Warp",
